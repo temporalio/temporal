@@ -10644,7 +10644,7 @@ func (x *OrphanedChildReplacementInfo) GetParentCurrentVersionHistoryItems() []*
 	return nil
 }
 
-type ForceRescheduleActivitiesRequest struct {
+type RescheduleActivityTasksRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Namespace shared by all activity task tokens in this request.
 	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
@@ -10657,20 +10657,20 @@ type ForceRescheduleActivitiesRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *ForceRescheduleActivitiesRequest) Reset() {
-	*x = ForceRescheduleActivitiesRequest{}
+func (x *RescheduleActivityTasksRequest) Reset() {
+	*x = RescheduleActivityTasksRequest{}
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[167]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ForceRescheduleActivitiesRequest) String() string {
+func (x *RescheduleActivityTasksRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ForceRescheduleActivitiesRequest) ProtoMessage() {}
+func (*RescheduleActivityTasksRequest) ProtoMessage() {}
 
-func (x *ForceRescheduleActivitiesRequest) ProtoReflect() protoreflect.Message {
+func (x *RescheduleActivityTasksRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[167]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -10682,33 +10682,33 @@ func (x *ForceRescheduleActivitiesRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ForceRescheduleActivitiesRequest.ProtoReflect.Descriptor instead.
-func (*ForceRescheduleActivitiesRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use RescheduleActivityTasksRequest.ProtoReflect.Descriptor instead.
+func (*RescheduleActivityTasksRequest) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_historyservice_v1_request_response_proto_rawDescGZIP(), []int{167}
 }
 
-func (x *ForceRescheduleActivitiesRequest) GetNamespaceId() string {
+func (x *RescheduleActivityTasksRequest) GetNamespaceId() string {
 	if x != nil {
 		return x.NamespaceId
 	}
 	return ""
 }
 
-func (x *ForceRescheduleActivitiesRequest) GetTaskTokens() [][]byte {
+func (x *RescheduleActivityTasksRequest) GetTaskTokens() [][]byte {
 	if x != nil {
 		return x.TaskTokens
 	}
 	return nil
 }
 
-func (x *ForceRescheduleActivitiesRequest) GetShardId() int32 {
+func (x *RescheduleActivityTasksRequest) GetShardId() int32 {
 	if x != nil {
 		return x.ShardId
 	}
 	return 0
 }
 
-type ForceRescheduleActivitiesResponse struct {
+type RescheduleActivityTasksResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tokens from the request whose attempts were not rescheduled because of an error that may be transient, such as a
 	// busy workflow. The caller can retry them.
@@ -10717,20 +10717,20 @@ type ForceRescheduleActivitiesResponse struct {
 	sizeCache        protoimpl.SizeCache
 }
 
-func (x *ForceRescheduleActivitiesResponse) Reset() {
-	*x = ForceRescheduleActivitiesResponse{}
+func (x *RescheduleActivityTasksResponse) Reset() {
+	*x = RescheduleActivityTasksResponse{}
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[168]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ForceRescheduleActivitiesResponse) String() string {
+func (x *RescheduleActivityTasksResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ForceRescheduleActivitiesResponse) ProtoMessage() {}
+func (*RescheduleActivityTasksResponse) ProtoMessage() {}
 
-func (x *ForceRescheduleActivitiesResponse) ProtoReflect() protoreflect.Message {
+func (x *RescheduleActivityTasksResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[168]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -10742,12 +10742,12 @@ func (x *ForceRescheduleActivitiesResponse) ProtoReflect() protoreflect.Message 
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ForceRescheduleActivitiesResponse.ProtoReflect.Descriptor instead.
-func (*ForceRescheduleActivitiesResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use RescheduleActivityTasksResponse.ProtoReflect.Descriptor instead.
+func (*RescheduleActivityTasksResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_historyservice_v1_request_response_proto_rawDescGZIP(), []int{168}
 }
 
-func (x *ForceRescheduleActivitiesResponse) GetFailedTaskTokens() [][]byte {
+func (x *RescheduleActivityTasksResponse) GetFailedTaskTokens() [][]byte {
 	if x != nil {
 		return x.FailedTaskTokens
 	}
@@ -11852,14 +11852,14 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	")PollWorkflowExecutionTimeSkippingResponse\x12f\n" +
 	"\bresponse\x18\x01 \x01(\v2J.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingResponseR\bresponse\"\xa3\x01\n" +
 	"\x1cOrphanedChildReplacementInfo\x12\x82\x01\n" +
-	"$parent_current_version_history_items\x18\x01 \x03(\v22.temporal.server.api.history.v1.VersionHistoryItemR parentCurrentVersionHistoryItems\"\x91\x01\n" +
-	" ForceRescheduleActivitiesRequest\x12!\n" +
+	"$parent_current_version_history_items\x18\x01 \x03(\v22.temporal.server.api.history.v1.VersionHistoryItemR parentCurrentVersionHistoryItems\"\x8f\x01\n" +
+	"\x1eRescheduleActivityTasksRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vtask_tokens\x18\x02 \x03(\fR\n" +
 	"taskTokens\x12\x19\n" +
 	"\bshard_id\x18\x03 \x01(\x05R\ashardId:\x0e\x92\xc4\x03\n" +
-	"\x1a\bshard_id\"Q\n" +
-	"!ForceRescheduleActivitiesResponse\x12,\n" +
+	"\x1a\bshard_id\"O\n" +
+	"\x1fRescheduleActivityTasksResponse\x12,\n" +
 	"\x12failed_task_tokens\x18\x01 \x03(\fR\x10failedTaskTokens:t\n" +
 	"\arouting\x12\x1f.google.protobuf.MessageOptions\x18\xc28 \x01(\v25.temporal.server.api.historyservice.v1.RoutingOptionsR\arouting\x88\x01\x01B<Z:go.temporal.io/server/api/historyservice/v1;historyserviceb\x06proto3"
 
@@ -12044,8 +12044,8 @@ var file_temporal_server_api_historyservice_v1_request_response_proto_goTypes = 
 	(*PollWorkflowExecutionTimeSkippingRequest)(nil),        // 164: temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingRequest
 	(*PollWorkflowExecutionTimeSkippingResponse)(nil),       // 165: temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingResponse
 	(*OrphanedChildReplacementInfo)(nil),                    // 166: temporal.server.api.historyservice.v1.OrphanedChildReplacementInfo
-	(*ForceRescheduleActivitiesRequest)(nil),                // 167: temporal.server.api.historyservice.v1.ForceRescheduleActivitiesRequest
-	(*ForceRescheduleActivitiesResponse)(nil),               // 168: temporal.server.api.historyservice.v1.ForceRescheduleActivitiesResponse
+	(*RescheduleActivityTasksRequest)(nil),                  // 167: temporal.server.api.historyservice.v1.RescheduleActivityTasksRequest
+	(*RescheduleActivityTasksResponse)(nil),                 // 168: temporal.server.api.historyservice.v1.RescheduleActivityTasksResponse
 	(*ExecuteMultiOperationRequest_Operation)(nil),          // 169: temporal.server.api.historyservice.v1.ExecuteMultiOperationRequest.Operation
 	(*ExecuteMultiOperationResponse_Response)(nil),          // 170: temporal.server.api.historyservice.v1.ExecuteMultiOperationResponse.Response
 	nil,                                                   // 171: temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedResponse.QueriesEntry

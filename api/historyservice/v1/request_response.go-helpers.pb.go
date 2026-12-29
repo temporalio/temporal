@@ -6184,35 +6184,35 @@ func (this *OrphanedChildReplacementInfo) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type ForceRescheduleActivitiesRequest to the protobuf v3 wire format
-func (val *ForceRescheduleActivitiesRequest) Marshal() ([]byte, error) {
+// Marshal an object of type RescheduleActivityTasksRequest to the protobuf v3 wire format
+func (val *RescheduleActivityTasksRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type ForceRescheduleActivitiesRequest from the protobuf v3 wire format
-func (val *ForceRescheduleActivitiesRequest) Unmarshal(buf []byte) error {
+// Unmarshal an object of type RescheduleActivityTasksRequest from the protobuf v3 wire format
+func (val *RescheduleActivityTasksRequest) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *ForceRescheduleActivitiesRequest) Size() int {
+func (val *RescheduleActivityTasksRequest) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two ForceRescheduleActivitiesRequest values are equivalent by recursively
+// Equal returns whether two RescheduleActivityTasksRequest values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *ForceRescheduleActivitiesRequest) Equal(that interface{}) bool {
+func (this *RescheduleActivityTasksRequest) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *ForceRescheduleActivitiesRequest
+	var that1 *RescheduleActivityTasksRequest
 	switch t := that.(type) {
-	case *ForceRescheduleActivitiesRequest:
+	case *RescheduleActivityTasksRequest:
 		that1 = t
-	case ForceRescheduleActivitiesRequest:
+	case RescheduleActivityTasksRequest:
 		that1 = &t
 	default:
 		return false
@@ -6221,35 +6221,35 @@ func (this *ForceRescheduleActivitiesRequest) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type ForceRescheduleActivitiesResponse to the protobuf v3 wire format
-func (val *ForceRescheduleActivitiesResponse) Marshal() ([]byte, error) {
+// Marshal an object of type RescheduleActivityTasksResponse to the protobuf v3 wire format
+func (val *RescheduleActivityTasksResponse) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type ForceRescheduleActivitiesResponse from the protobuf v3 wire format
-func (val *ForceRescheduleActivitiesResponse) Unmarshal(buf []byte) error {
+// Unmarshal an object of type RescheduleActivityTasksResponse from the protobuf v3 wire format
+func (val *RescheduleActivityTasksResponse) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *ForceRescheduleActivitiesResponse) Size() int {
+func (val *RescheduleActivityTasksResponse) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two ForceRescheduleActivitiesResponse values are equivalent by recursively
+// Equal returns whether two RescheduleActivityTasksResponse values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *ForceRescheduleActivitiesResponse) Equal(that interface{}) bool {
+func (this *RescheduleActivityTasksResponse) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *ForceRescheduleActivitiesResponse
+	var that1 *RescheduleActivityTasksResponse
 	switch t := that.(type) {
-	case *ForceRescheduleActivitiesResponse:
+	case *RescheduleActivityTasksResponse:
 		that1 = t
-	case ForceRescheduleActivitiesResponse:
+	case RescheduleActivityTasksResponse:
 		that1 = &t
 	default:
 		return false

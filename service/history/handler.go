@@ -60,7 +60,7 @@ import (
 	"go.temporal.io/server/service/history/api/forcedeleteworkflowexecution"
 	"go.temporal.io/server/service/history/api/getdlqtasks"
 	"go.temporal.io/server/service/history/api/listqueues"
-	"go.temporal.io/server/service/history/api/rescheduleactivities"
+	"go.temporal.io/server/service/history/api/rescheduleactivitytasks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
@@ -417,25 +417,25 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 	return response, nil
 }
 
-// ForceRescheduleActivities reschedules activity attempts after their worker's lease expires.
+// RescheduleActivityTasks reschedules activity attempts after their worker's lease expires.
 // Each attempt is failed with a retryable failure, as if its worker had called RespondActivityTaskFailed.
 // Each workflow's attempts are failed in one update, and each standalone activity's attempt on its own.
 // Like AddTasks, the request covers one shard and is rejected if any token is invalid or on another shard.
 // Attempts that fail to reschedule are returned in the response so that the caller can retry them.
-func (h *Handler) ForceRescheduleActivities(
+func (h *Handler) RescheduleActivityTasks(
 	ctx context.Context,
-	request *historyservice.ForceRescheduleActivitiesRequest,
-) (*historyservice.ForceRescheduleActivitiesResponse, error) {
+	request *historyservice.RescheduleActivityTasksRequest,
+) (*historyservice.RescheduleActivityTasksResponse, error) {
 	namespaceID := namespace.ID(request.GetNamespaceId())
-	tokens, err := h.tokenSerializer.DeserializeForceRescheduleActivityTokens(namespaceID.String(), request.GetTaskTokens())
+	tokens, err := h.tokenSerializer.DeserializeRescheduleActivityTaskTokens(namespaceID.String(), request.GetTaskTokens())
 	if err != nil {
 		return nil, err
 	}
-	if err := h.validateForceRescheduleShard(namespaceID, request.GetShardId(), tokens); err != nil {
+	if err := h.validateRescheduleShard(namespaceID, request.GetShardId(), tokens); err != nil {
 		return nil, err
 	}
 	if len(tokens) == 0 {
-		return &historyservice.ForceRescheduleActivitiesResponse{}, nil
+		return &historyservice.RescheduleActivityTasksResponse{}, nil
 	}
 
 	shardContext, err := h.controller.GetShardByID(request.GetShardId())
@@ -446,18 +446,18 @@ func (h *Handler) ForceRescheduleActivities(
 	if err != nil {
 		return nil, h.convertError(err)
 	}
-	response := &historyservice.ForceRescheduleActivitiesResponse{}
-	workflows, standalone := groupForceRescheduleTokens(tokens)
+	response := &historyservice.RescheduleActivityTasksResponse{}
+	workflows, standalone := groupRescheduleTokens(tokens)
 	// reschedule fails the attempts at indexes and records them in the response if they may be retried.
 	reschedule := func(indexes []int, fn func() error) error {
 		err := fn()
-		failed, requestErr := forceRescheduleResult(ctx, err)
+		failed, requestErr := rescheduleResult(ctx, err)
 		if requestErr != nil {
 			return h.convertError(requestErr)
 		}
 		if failed {
 			token := tokens[indexes[0]]
-			h.throttledLogger.Warn("Failed to force-reschedule activities",
+			h.throttledLogger.Warn("Failed to reschedule activity tasks",
 				tag.WorkflowNamespaceID(namespaceID.String()),
 				tag.WorkflowID(token.GetWorkflowId()),
 				tag.WorkflowRunID(token.GetRunId()),
@@ -483,7 +483,7 @@ func (h *Handler) ForceRescheduleActivities(
 	}
 	for _, i := range standalone {
 		if err := reschedule([]int{i}, func() error {
-			return rescheduleactivities.InvokeStandalone(ctx, namespaceID, tokens[i], request.GetTaskTokens()[i])
+			return rescheduleactivitytasks.InvokeStandalone(ctx, namespaceID, tokens[i], request.GetTaskTokens()[i])
 		}); err != nil {
 			return nil, err
 		}
@@ -491,8 +491,8 @@ func (h *Handler) ForceRescheduleActivities(
 	return response, nil
 }
 
-// validateForceRescheduleShard checks that the execution of every token is on shardID.
-func (h *Handler) validateForceRescheduleShard(namespaceID namespace.ID, shardID int32, tokens []*tokenspb.Task) error {
+// validateRescheduleShard checks that the execution of every token is on shardID.
+func (h *Handler) validateRescheduleShard(namespaceID namespace.ID, shardID int32, tokens []*tokenspb.Task) error {
 	for i, token := range tokens {
 		if tokenShardID := h.config.GetShardID(namespaceID, tasktoken.BusinessID(token)); tokenShardID != shardID {
 			return serviceerror.NewInvalidArgumentf(
@@ -502,9 +502,9 @@ func (h *Handler) validateForceRescheduleShard(namespaceID namespace.ID, shardID
 	return nil
 }
 
-// groupForceRescheduleTokens returns the indexes of the workflow activity tokens grouped by workflow execution, in the
+// groupRescheduleTokens returns the indexes of the workflow activity tokens grouped by workflow execution, in the
 // order each execution first appears, and the indexes of the standalone activity tokens.
-func groupForceRescheduleTokens(tokens []*tokenspb.Task) (workflows [][]int, standalone []int) {
+func groupRescheduleTokens(tokens []*tokenspb.Task) (workflows [][]int, standalone []int) {
 	type executionKey struct{ workflowID, runID string }
 	groupIndex := make(map[executionKey]int)
 	for i, token := range tokens {
@@ -524,10 +524,10 @@ func groupForceRescheduleTokens(tokens []*tokenspb.Task) (workflows [][]int, sta
 	return workflows, standalone
 }
 
-// forceRescheduleResult classifies the error from rescheduling one activity attempt. The attempt is skipped if it
+// rescheduleResult classifies the error from rescheduling one activity attempt. The attempt is skipped if it
 // already ended, and reported as failed so that the caller can retry it if the error may be transient. requestErr is
 // set when the remaining attempts would fail the same way, such as when this host no longer owns the shard.
-func forceRescheduleResult(ctx context.Context, err error) (failed bool, requestErr error) {
+func rescheduleResult(ctx context.Context, err error) (failed bool, requestErr error) {
 	if err == nil {
 		return false, nil
 	}

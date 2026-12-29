@@ -205,20 +205,6 @@ func (c *metricClient) ForceDeleteWorkflowExecution(
 	return c.client.ForceDeleteWorkflowExecution(ctx, request, opts...)
 }
 
-func (c *metricClient) ForceRescheduleActivities(
-	ctx context.Context,
-	request *historyservice.ForceRescheduleActivitiesRequest,
-	opts ...grpc.CallOption,
-) (_ *historyservice.ForceRescheduleActivitiesResponse, retError error) {
-
-	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientForceRescheduleActivities")
-	defer func() {
-		c.finishMetricsRecording(metricsHandler, startTime, retError)
-	}()
-
-	return c.client.ForceRescheduleActivities(ctx, request, opts...)
-}
-
 func (c *metricClient) GenerateLastHistoryReplicationTasks(
 	ctx context.Context,
 	request *historyservice.GenerateLastHistoryReplicationTasksRequest,
@@ -749,6 +735,20 @@ func (c *metricClient) RequestCancelWorkflowExecution(
 	}()
 
 	return c.client.RequestCancelWorkflowExecution(ctx, request, opts...)
+}
+
+func (c *metricClient) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.RescheduleActivityTasksResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientRescheduleActivityTasks")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.RescheduleActivityTasks(ctx, request, opts...)
 }
 
 func (c *metricClient) ResetActivity(

@@ -1503,7 +1503,7 @@ message OrphanedChildReplacementInfo {
   repeated temporal.server.api.history.v1.VersionHistoryItem parent_current_version_history_items = 1;
 }
 
-message ForceRescheduleActivitiesRequest {
+message RescheduleActivityTasksRequest {
   option (routing).shard_id = "shard_id";
 
   // Namespace shared by all activity task tokens in this request.
@@ -1515,7 +1515,7 @@ message ForceRescheduleActivitiesRequest {
   int32 shard_id = 3;
 }
 
-message ForceRescheduleActivitiesResponse {
+message RescheduleActivityTasksResponse {
   // Tokens from the request whose attempts were not rescheduled because of an error that may be transient, such as a
   // busy workflow. The caller can retry them.
   repeated bytes failed_task_tokens = 1;

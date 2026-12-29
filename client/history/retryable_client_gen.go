@@ -236,21 +236,6 @@ func (c *retryableClient) ForceDeleteWorkflowExecution(
 	return resp, err
 }
 
-func (c *retryableClient) ForceRescheduleActivities(
-	ctx context.Context,
-	request *historyservice.ForceRescheduleActivitiesRequest,
-	opts ...grpc.CallOption,
-) (*historyservice.ForceRescheduleActivitiesResponse, error) {
-	var resp *historyservice.ForceRescheduleActivitiesResponse
-	op := func(ctx context.Context) error {
-		var err error
-		resp, err = c.client.ForceRescheduleActivities(ctx, request, opts...)
-		return err
-	}
-	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
-	return resp, err
-}
-
 func (c *retryableClient) GenerateLastHistoryReplicationTasks(
 	ctx context.Context,
 	request *historyservice.GenerateLastHistoryReplicationTasksRequest,
@@ -815,6 +800,21 @@ func (c *retryableClient) RequestCancelWorkflowExecution(
 	op := func(ctx context.Context) error {
 		var err error
 		resp, err = c.client.RequestCancelWorkflowExecution(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
+func (c *retryableClient) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.RescheduleActivityTasksResponse, error) {
+	var resp *historyservice.RescheduleActivityTasksResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.RescheduleActivityTasks(ctx, request, opts...)
 		return err
 	}
 	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)

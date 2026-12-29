@@ -26,7 +26,7 @@ var File_temporal_server_api_historyservice_v1_service_proto protoreflect.FileDe
 
 const file_temporal_server_api_historyservice_v1_service_proto_rawDesc = "" +
 	"\n" +
-	"3temporal/server/api/historyservice/v1/service.proto\x12%temporal.server.api.historyservice.v1\x1a0temporal/server/api/common/v1/api_category.proto\x1a<temporal/server/api/historyservice/v1/request_response.proto2\x99m\n" +
+	"3temporal/server/api/historyservice/v1/service.proto\x12%temporal.server.api.historyservice.v1\x1a0temporal/server/api/common/v1/api_category.proto\x1a<temporal/server/api/historyservice/v1/request_response.proto2\x93m\n" +
 	"\x0eHistoryService\x12\xad\x01\n" +
 	"\x16StartWorkflowExecution\x12D.temporal.server.api.historyservice.v1.StartWorkflowExecutionRequest\x1aE.temporal.server.api.historyservice.v1.StartWorkflowExecutionResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\x98\x01\n" +
 	"\x0fGetMutableState\x12=.temporal.server.api.historyservice.v1.GetMutableStateRequest\x1a>.temporal.server.api.historyservice.v1.GetMutableStateResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\x9b\x01\n" +
@@ -109,8 +109,8 @@ const file_temporal_server_api_historyservice_v1_service_proto_rawDesc = "" +
 	"\x18UnpauseWorkflowExecution\x12F.temporal.server.api.historyservice.v1.UnpauseWorkflowExecutionRequest\x1aG.temporal.server.api.historyservice.v1.UnpauseWorkflowExecutionResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xa4\x01\n" +
 	"\x13StartNexusOperation\x12A.temporal.server.api.historyservice.v1.StartNexusOperationRequest\x1aB.temporal.server.api.historyservice.v1.StartNexusOperationResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xa7\x01\n" +
 	"\x14CancelNexusOperation\x12B.temporal.server.api.historyservice.v1.CancelNexusOperationRequest\x1aC.temporal.server.api.historyservice.v1.CancelNexusOperationResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xce\x01\n" +
-	"!PollWorkflowExecutionTimeSkipping\x12O.temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingRequest\x1aP.temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingResponse\"\x06\x8a\xb5\x18\x02\b\x02\x12\xb6\x01\n" +
-	"\x19ForceRescheduleActivities\x12G.temporal.server.api.historyservice.v1.ForceRescheduleActivitiesRequest\x1aH.temporal.server.api.historyservice.v1.ForceRescheduleActivitiesResponse\"\x06\x8a\xb5\x18\x02\b\x01B<Z:go.temporal.io/server/api/historyservice/v1;historyserviceb\x06proto3"
+	"!PollWorkflowExecutionTimeSkipping\x12O.temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingRequest\x1aP.temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingResponse\"\x06\x8a\xb5\x18\x02\b\x02\x12\xb0\x01\n" +
+	"\x17RescheduleActivityTasks\x12E.temporal.server.api.historyservice.v1.RescheduleActivityTasksRequest\x1aF.temporal.server.api.historyservice.v1.RescheduleActivityTasksResponse\"\x06\x8a\xb5\x18\x02\b\x01B<Z:go.temporal.io/server/api/historyservice/v1;historyserviceb\x06proto3"
 
 var file_temporal_server_api_historyservice_v1_service_proto_goTypes = []any{
 	(*StartWorkflowExecutionRequest)(nil),                  // 0: temporal.server.api.historyservice.v1.StartWorkflowExecutionRequest
@@ -192,7 +192,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_goTypes = []any{
 	(*StartNexusOperationRequest)(nil),                     // 76: temporal.server.api.historyservice.v1.StartNexusOperationRequest
 	(*CancelNexusOperationRequest)(nil),                    // 77: temporal.server.api.historyservice.v1.CancelNexusOperationRequest
 	(*PollWorkflowExecutionTimeSkippingRequest)(nil),       // 78: temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingRequest
-	(*ForceRescheduleActivitiesRequest)(nil),               // 79: temporal.server.api.historyservice.v1.ForceRescheduleActivitiesRequest
+	(*RescheduleActivityTasksRequest)(nil),                 // 79: temporal.server.api.historyservice.v1.RescheduleActivityTasksRequest
 	(*StartWorkflowExecutionResponse)(nil),                 // 80: temporal.server.api.historyservice.v1.StartWorkflowExecutionResponse
 	(*GetMutableStateResponse)(nil),                        // 81: temporal.server.api.historyservice.v1.GetMutableStateResponse
 	(*PollMutableStateResponse)(nil),                       // 82: temporal.server.api.historyservice.v1.PollMutableStateResponse
@@ -272,7 +272,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_goTypes = []any{
 	(*StartNexusOperationResponse)(nil),                    // 156: temporal.server.api.historyservice.v1.StartNexusOperationResponse
 	(*CancelNexusOperationResponse)(nil),                   // 157: temporal.server.api.historyservice.v1.CancelNexusOperationResponse
 	(*PollWorkflowExecutionTimeSkippingResponse)(nil),      // 158: temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingResponse
-	(*ForceRescheduleActivitiesResponse)(nil),              // 159: temporal.server.api.historyservice.v1.ForceRescheduleActivitiesResponse
+	(*RescheduleActivityTasksResponse)(nil),                // 159: temporal.server.api.historyservice.v1.RescheduleActivityTasksResponse
 }
 var file_temporal_server_api_historyservice_v1_service_proto_depIdxs = []int32{
 	0,   // 0: temporal.server.api.historyservice.v1.HistoryService.StartWorkflowExecution:input_type -> temporal.server.api.historyservice.v1.StartWorkflowExecutionRequest
@@ -354,7 +354,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_depIdxs = []int32{
 	76,  // 76: temporal.server.api.historyservice.v1.HistoryService.StartNexusOperation:input_type -> temporal.server.api.historyservice.v1.StartNexusOperationRequest
 	77,  // 77: temporal.server.api.historyservice.v1.HistoryService.CancelNexusOperation:input_type -> temporal.server.api.historyservice.v1.CancelNexusOperationRequest
 	78,  // 78: temporal.server.api.historyservice.v1.HistoryService.PollWorkflowExecutionTimeSkipping:input_type -> temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingRequest
-	79,  // 79: temporal.server.api.historyservice.v1.HistoryService.ForceRescheduleActivities:input_type -> temporal.server.api.historyservice.v1.ForceRescheduleActivitiesRequest
+	79,  // 79: temporal.server.api.historyservice.v1.HistoryService.RescheduleActivityTasks:input_type -> temporal.server.api.historyservice.v1.RescheduleActivityTasksRequest
 	80,  // 80: temporal.server.api.historyservice.v1.HistoryService.StartWorkflowExecution:output_type -> temporal.server.api.historyservice.v1.StartWorkflowExecutionResponse
 	81,  // 81: temporal.server.api.historyservice.v1.HistoryService.GetMutableState:output_type -> temporal.server.api.historyservice.v1.GetMutableStateResponse
 	82,  // 82: temporal.server.api.historyservice.v1.HistoryService.PollMutableState:output_type -> temporal.server.api.historyservice.v1.PollMutableStateResponse
@@ -434,7 +434,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_depIdxs = []int32{
 	156, // 156: temporal.server.api.historyservice.v1.HistoryService.StartNexusOperation:output_type -> temporal.server.api.historyservice.v1.StartNexusOperationResponse
 	157, // 157: temporal.server.api.historyservice.v1.HistoryService.CancelNexusOperation:output_type -> temporal.server.api.historyservice.v1.CancelNexusOperationResponse
 	158, // 158: temporal.server.api.historyservice.v1.HistoryService.PollWorkflowExecutionTimeSkipping:output_type -> temporal.server.api.historyservice.v1.PollWorkflowExecutionTimeSkippingResponse
-	159, // 159: temporal.server.api.historyservice.v1.HistoryService.ForceRescheduleActivities:output_type -> temporal.server.api.historyservice.v1.ForceRescheduleActivitiesResponse
+	159, // 159: temporal.server.api.historyservice.v1.HistoryService.RescheduleActivityTasks:output_type -> temporal.server.api.historyservice.v1.RescheduleActivityTasksResponse
 	80,  // [80:160] is the sub-list for method output_type
 	0,   // [0:80] is the sub-list for method input_type
 	0,   // [0:0] is the sub-list for extension type_name

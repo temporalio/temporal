@@ -39,7 +39,7 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func TestForceRescheduleActivities(t *testing.T) {
+func TestRescheduleActivityTasks(t *testing.T) {
 	t.Parallel()
 
 	const namespaceID = "test-namespace-id"
@@ -143,7 +143,7 @@ func TestForceRescheduleActivities(t *testing.T) {
 		{name: "another namespace", tokens: [][]byte{tokenA, foreignToken}, err: serviceerror.NewInvalidArgument("Activity task token at index 1: does not match the request namespace")},
 		{name: "invalid component reference", tokens: [][]byte{badRefToken}, err: serviceerror.NewInvalidArgument("Activity task token at index 0: has an invalid component reference")},
 		{name: "another shard", tokens: [][]byte{tokenA}, shardID: 2, err: serviceerror.NewInvalidArgument("Activity task token at index 0 is for shard 1, not request shard 2")},
-		{name: "oversized", tokens: make([][]byte, tasktoken.MaxForceRescheduleActivityTokens+1), err: serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", tasktoken.MaxForceRescheduleActivityTokens)},
+		{name: "oversized", tokens: make([][]byte, tasktoken.MaxRescheduleActivityTaskTokens+1), err: serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", tasktoken.MaxRescheduleActivityTaskTokens)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -191,7 +191,7 @@ func TestForceRescheduleActivities(t *testing.T) {
 			if shardID == 0 {
 				shardID = 1
 			}
-			response, err := h.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
+			response, err := h.RescheduleActivityTasks(ctx, &historyservice.RescheduleActivityTasksRequest{
 				NamespaceId: namespaceID,
 				TaskTokens:  tc.tokens,
 				ShardId:     shardID,
@@ -201,7 +201,7 @@ func TestForceRescheduleActivities(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesResponse{FailedTaskTokens: tc.failed}, response)
+			protorequire.ProtoEqual(t, &historyservice.RescheduleActivityTasksResponse{FailedTaskTokens: tc.failed}, response)
 		})
 	}
 }

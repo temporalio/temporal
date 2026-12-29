@@ -10,8 +10,8 @@ import (
 
 type Serializer struct{}
 
-// MaxForceRescheduleActivityTokens is the maximum batch size for HistoryService.ForceRescheduleActivities.
-const MaxForceRescheduleActivityTokens = 100
+// MaxRescheduleActivityTaskTokens is the maximum batch size for HistoryService.RescheduleActivityTasks.
+const MaxRescheduleActivityTaskTokens = 100
 
 // NewSerializer creates a new instance of Serializer
 func NewSerializer() *Serializer {
@@ -31,18 +31,18 @@ func (s *Serializer) Deserialize(data []byte) (*tokenspb.Task, error) {
 	return taskToken, err
 }
 
-// DeserializeForceRescheduleActivityTokens validates the entire batch before it is applied.
-func (s *Serializer) DeserializeForceRescheduleActivityTokens(namespaceID string, taskTokens [][]byte) ([]*tokenspb.Task, error) {
+// DeserializeRescheduleActivityTaskTokens validates the entire batch before it is applied.
+func (s *Serializer) DeserializeRescheduleActivityTaskTokens(namespaceID string, taskTokens [][]byte) ([]*tokenspb.Task, error) {
 	if namespaceID == "" {
 		return nil, serviceerror.NewInvalidArgument("Namespace ID is required")
 	}
-	if len(taskTokens) > MaxForceRescheduleActivityTokens {
-		return nil, serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", MaxForceRescheduleActivityTokens)
+	if len(taskTokens) > MaxRescheduleActivityTaskTokens {
+		return nil, serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", MaxRescheduleActivityTaskTokens)
 	}
 
 	tokens := make([]*tokenspb.Task, 0, len(taskTokens))
 	for i, taskToken := range taskTokens {
-		token, err := s.DeserializeForceRescheduleActivityToken(namespaceID, taskToken)
+		token, err := s.DeserializeRescheduleActivityTaskToken(namespaceID, taskToken)
 		if err != nil {
 			return nil, serviceerror.NewInvalidArgumentf("Activity task token at index %d: %v", i, err)
 		}
@@ -51,9 +51,9 @@ func (s *Serializer) DeserializeForceRescheduleActivityTokens(namespaceID string
 	return tokens, nil
 }
 
-// DeserializeForceRescheduleActivityToken returns the workflow or standalone activity task token in data. It fails if
+// DeserializeRescheduleActivityTaskToken returns the workflow or standalone activity task token in data. It fails if
 // data is malformed, belongs to another namespace, or is not an activity task token.
-func (s *Serializer) DeserializeForceRescheduleActivityToken(namespaceID string, data []byte) (*tokenspb.Task, error) {
+func (s *Serializer) DeserializeRescheduleActivityTaskToken(namespaceID string, data []byte) (*tokenspb.Task, error) {
 	token, err := s.Deserialize(data)
 	if err != nil {
 		return nil, errors.New("cannot deserialize")

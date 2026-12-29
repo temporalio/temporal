@@ -8,7 +8,7 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 )
 
-func TestDeserializeForceRescheduleActivityToken(t *testing.T) {
+func TestDeserializeRescheduleActivityTaskToken(t *testing.T) {
 	t.Parallel()
 
 	const namespaceID = "namespace-id"
@@ -65,7 +65,7 @@ func TestDeserializeForceRescheduleActivityToken(t *testing.T) {
 				data, err = s.Serialize(tc.token)
 				require.NoError(t, err)
 			}
-			token, err := s.DeserializeForceRescheduleActivityToken(namespaceID, data)
+			token, err := s.DeserializeRescheduleActivityTaskToken(namespaceID, data)
 			if tc.err != "" {
 				require.EqualError(t, err, tc.err)
 				return

@@ -275,26 +275,6 @@ func (c *clientImpl) ForceDeleteWorkflowExecution(
 	return response, nil
 }
 
-func (c *clientImpl) ForceRescheduleActivities(
-	ctx context.Context,
-	request *historyservice.ForceRescheduleActivitiesRequest,
-	opts ...grpc.CallOption,
-) (*historyservice.ForceRescheduleActivitiesResponse, error) {
-	shardID := request.GetShardId()
-	var response *historyservice.ForceRescheduleActivitiesResponse
-	op := func(ctx context.Context, client historyservice.HistoryServiceClient) error {
-		var err error
-		ctx, cancel := c.createContext(ctx)
-		defer cancel()
-		response, err = client.ForceRescheduleActivities(ctx, request, opts...)
-		return err
-	}
-	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {
-		return nil, err
-	}
-	return response, nil
-}
-
 func (c *clientImpl) GenerateLastHistoryReplicationTasks(
 	ctx context.Context,
 	request *historyservice.GenerateLastHistoryReplicationTasksRequest,
@@ -1023,6 +1003,26 @@ func (c *clientImpl) RequestCancelWorkflowExecution(
 		ctx, cancel := c.createContext(ctx)
 		defer cancel()
 		response, err = client.RequestCancelWorkflowExecution(ctx, request, opts...)
+		return err
+	}
+	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+func (c *clientImpl) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.RescheduleActivityTasksResponse, error) {
+	shardID := request.GetShardId()
+	var response *historyservice.RescheduleActivityTasksResponse
+	op := func(ctx context.Context, client historyservice.HistoryServiceClient) error {
+		var err error
+		ctx, cancel := c.createContext(ctx)
+		defer cancel()
+		response, err = client.RescheduleActivityTasks(ctx, request, opts...)
 		return err
 	}
 	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {
