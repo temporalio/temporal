@@ -141,13 +141,16 @@ func (d *namespaceHandler) replicationClusters(detail *persistencespb.NamespaceD
 	return d.replicationResolverFactory(detail).ClusterNames(namespace.EmptyBusinessID)
 }
 
-func (d *namespaceHandler) isMultiClusterNamespace(detail *persistencespb.NamespaceDetail, isGlobal bool) bool {
-	if !isGlobal {
+// automaticActivityRescheduling reports whether SDKs should send activity bindings in worker heartbeats.
+// Multi-cluster namespaces are excluded because the worker group's state replicates asynchronously.
+func (d *namespaceHandler) automaticActivityRescheduling(name string) bool {
+	if !d.config.WorkerHeartbeatsEnabled(name) ||
+		!d.config.EnableChasm(name) ||
+		!d.config.EnableDurableWorkerHeartbeats(name) {
 		return false
 	}
-	resolver := d.replicationResolverFactory(detail)
-	resolver.SetGlobalFlag(isGlobal)
-	return len(resolver.ClusterNames(namespace.EmptyBusinessID)) > 1
+	ns, err := d.namespaceRegistry.GetNamespace(namespace.Name(name))
+	return err == nil && ns.ReplicationPolicy() == namespace.ReplicationPolicyOneCluster
 }
 
 // RegisterNamespace register a new namespace
@@ -420,8 +423,7 @@ func (d *namespaceHandler) ListNamespaces(
 			d.createResponse(
 				namespace.Namespace.Info,
 				namespace.Namespace.Config,
-				namespace.Namespace.ReplicationConfig,
-				d.isMultiClusterNamespace(namespace.Namespace, namespace.IsGlobalNamespace))
+				namespace.Namespace.ReplicationConfig)
 		namespaces = append(namespaces, desc)
 	}
 
@@ -458,8 +460,7 @@ func (d *namespaceHandler) DescribeNamespace(
 		FailoverVersion:   resp.Namespace.FailoverVersion,
 	}
 	response.NamespaceInfo, response.Config, response.ReplicationConfig, response.FailoverHistory =
-		d.createResponse(resp.Namespace.Info, resp.Namespace.Config, resp.Namespace.ReplicationConfig,
-			d.isMultiClusterNamespace(resp.Namespace, resp.IsGlobalNamespace))
+		d.createResponse(resp.Namespace.Info, resp.Namespace.Config, resp.Namespace.ReplicationConfig)
 	return response, nil
 }
 
@@ -488,8 +489,7 @@ func (d *namespaceHandler) describeNamespaceFromRegistry(request *workflowservic
 		FailoverVersion:   ns.FailoverVersion(namespace.EmptyBusinessID),
 	}
 	response.NamespaceInfo, response.Config, response.ReplicationConfig, response.FailoverHistory =
-		d.createResponse(ns.Info(), ns.Config(), ns.ReplicationConfig(),
-			ns.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster)
+		d.createResponse(ns.Info(), ns.Config(), ns.ReplicationConfig())
 	return response, nil
 }
 
@@ -890,8 +890,7 @@ func (d *namespaceHandler) updateNamespace(
 		IsGlobalNamespace: isGlobalNamespace,
 		FailoverVersion:   failoverVersion,
 	}
-	response.NamespaceInfo, response.Config, response.ReplicationConfig, _ =
-		d.createResponse(info, config, replicationConfig, d.isMultiClusterNamespace(detail, isGlobalNamespace))
+	response.NamespaceInfo, response.Config, response.ReplicationConfig, _ = d.createResponse(info, config, replicationConfig)
 
 	d.logger.Info("Update namespace succeeded",
 		tag.WorkflowNamespace(info.Name),
@@ -1313,7 +1312,6 @@ func (d *namespaceHandler) createResponse(
 	info *persistencespb.NamespaceInfo,
 	config *persistencespb.NamespaceConfig,
 	replicationConfig *persistencespb.NamespaceReplicationConfig,
-	multiCluster bool,
 ) (*namespacepb.NamespaceInfo, *namespacepb.NamespaceConfig, *replicationpb.NamespaceReplicationConfig, []*replicationpb.FailoverStatus) {
 	numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute := d.config.NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute(info.Name)
 	updateCallbacksEnabled := d.config.EnableChasm(info.Name) &&
@@ -1321,11 +1319,9 @@ func (d *namespaceHandler) createResponse(
 		d.config.EnableWorkflowUpdateCallbacks(info.Name)
 
 	// Config settings for standalone Nexus operations.
-	chasmEnabled := d.config.EnableChasm(info.Name)
-	sanoEnabled := chasmEnabled && d.config.StandaloneNexusOperationsEnabled(info.Name)
+	sanoEnabled := d.config.EnableChasm(info.Name) && d.config.StandaloneNexusOperationsEnabled(info.Name)
 	sanoBatchEnabled := d.config.EnableBatchOperationsForStandaloneNexusOperations(info.Name)
 	sanoCallbackKinds := d.config.StandaloneNexusOperationEnabledCallbackKinds(info.Name)
-	workerHeartbeats := d.config.WorkerHeartbeatsEnabled(info.Name)
 
 	infoResult := &namespacepb.NamespaceInfo{
 		Name:        info.Name,
@@ -1340,8 +1336,8 @@ func (d *namespaceHandler) createResponse(
 			SyncUpdate:                                    d.config.EnableUpdateWorkflowExecution(info.Name),
 			AsyncUpdate:                                   d.config.EnableUpdateWorkflowExecutionAsyncAccepted(info.Name),
 			ReportedProblemsSearchAttribute:               numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute > 0,
-			WorkerHeartbeats:                              workerHeartbeats,
-			AutomaticActivityRescheduling:                 workerHeartbeats && chasmEnabled && !multiCluster && d.config.EnableDurableWorkerHeartbeats(info.Name),
+			WorkerHeartbeats:                              d.config.WorkerHeartbeatsEnabled(info.Name),
+			AutomaticActivityRescheduling:                 d.automaticActivityRescheduling(info.Name),
 			WorkflowPause:                                 d.config.WorkflowPauseEnabled(info.Name),
 			StandaloneActivities:                          d.config.Activity.Enabled(info.Name),
 			StandaloneActivityStartDelay:                  d.config.Activity.Enabled(info.Name) && d.config.Activity.StartDelayEnabled(info.Name),
