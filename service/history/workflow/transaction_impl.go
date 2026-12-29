@@ -625,9 +625,9 @@ func NotifyOnExecutionMutation(
 	if len(workflowMutation.UpsertChasmNodes) > 0 ||
 		len(workflowMutation.DeleteChasmNodes) > 0 {
 		engine.NotifyChasmExecution(chasm.ExecutionKey{
-			NamespaceID: workflowMutation.ExecutionInfo.GetNamespaceId(),
-			BusinessID:  workflowMutation.ExecutionInfo.GetWorkflowId(),
-			RunID:       workflowMutation.ExecutionState.GetRunId(),
+			NamespaceID: workflowMutation.ExecutionInfo.NamespaceId,
+			BusinessID:  workflowMutation.ExecutionInfo.WorkflowId,
+			RunID:       workflowMutation.ExecutionState.RunId,
 		}, nil)
 	}
 	notifyFastForwardUpdate(engine, archetypeID, workflowMutation.ExecutionInfo, workflowMutation.ExecutionState)
