@@ -2,7 +2,9 @@ package set
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
@@ -24,7 +26,7 @@ func (m Mutation[K]) IsEmpty() bool {
 }
 
 // Set is a CHASM component holding unique values. Update is idempotent, and a value in both Add and
-// Remove of one mutation ends up absent. Read returns values in the order they were first added.
+// Remove of one mutation ends up absent.
 type Set[K comparable] interface {
 	chasm.Component
 
@@ -54,37 +56,26 @@ func (s *set[K]) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 }
 
 func (s *set[K]) Update(_ chasm.MutableContext, mutation Mutation[K]) error {
-	removed := make(map[K]struct{}, len(mutation.Remove))
-	for _, value := range mutation.Remove {
-		removed[value] = struct{}{}
-	}
-	kept := make(map[K]struct{}, len(s.Values)+len(mutation.Add))
-	values := make([][]byte, 0, len(s.Values)+len(mutation.Add))
-	keep := func(value K, data []byte) {
-		if _, ok := removed[value]; ok {
-			return
-		}
-		if _, ok := kept[value]; ok {
-			return
-		}
-		kept[value] = struct{}{}
-		values = append(values, data)
-	}
+	values := make(map[K][]byte, len(s.Values)+len(mutation.Add))
 	for _, data := range s.Values {
 		value, err := decode[K](data)
 		if err != nil {
 			return err
 		}
-		keep(value, data)
+		values[value] = data
 	}
 	for _, value := range mutation.Add {
 		data, err := encode(value)
 		if err != nil {
 			return err
 		}
-		keep(value, data)
+		values[value] = data
 	}
-	s.Values = values
+	// Removing after adding makes a value in both lists end up absent.
+	for _, value := range mutation.Remove {
+		delete(values, value)
+	}
+	s.Values = slices.Collect(maps.Values(values))
 	return nil
 }
 

@@ -25,7 +25,7 @@ const (
 // SetState stores the full contents of a set.
 type SetState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Unique values in the order they were first added. Stored as bytes because values, such as activity
+	// Unique values, in no particular order. Stored as bytes because values, such as activity
 	// task tokens, may hold arbitrary bytes, which a proto string field rejects as invalid UTF-8.
 	Values        [][]byte `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
 	unknownFields protoimpl.UnknownFields

@@ -24,7 +24,7 @@ func TestStringSetUpdate(t *testing.T) {
 			expected: []string{"b", "a"},
 		},
 		{
-			name:     "keep insertion order",
+			name:     "add and remove",
 			initial:  []string{"c", "a", "b"},
 			mutation: Mutation[string]{Add: []string{"d"}, Remove: []string{"a"}},
 			expected: []string{"c", "b", "d"},
@@ -77,12 +77,12 @@ func TestStringSetUpdate(t *testing.T) {
 			require.NoError(t, s.Update(ctx, tc.mutation))
 			values, err := s.Read(ctx)
 			require.NoError(t, err)
-			require.Equal(t, tc.expected, values)
+			require.ElementsMatch(t, tc.expected, values)
 
 			require.NoError(t, s.Update(ctx, tc.mutation))
 			values, err = s.Read(ctx)
 			require.NoError(t, err)
-			require.Equal(t, tc.expected, values)
+			require.ElementsMatch(t, tc.expected, values)
 		})
 	}
 }
@@ -99,12 +99,12 @@ func TestStringSetPersistsArbitraryBytes(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(blob, decoded.SetState))
 	read, err := decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []string{"\xff\xfe", "\x00\x01"}, read)
+	require.ElementsMatch(t, []string{"\xff\xfe", "\x00\x01"}, read)
 
 	require.NoError(t, decoded.Update(ctx, Mutation[string]{Remove: []string{"\xff\xfe"}}))
 	read, err = decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []string{"\x00\x01"}, read)
+	require.ElementsMatch(t, []string{"\x00\x01"}, read)
 }
 
 // testRoundTrip checks that values survive storage, in the order they were added, and that a duplicate is ignored.
@@ -120,12 +120,12 @@ func testRoundTrip[K Value](t *testing.T, values ...K) {
 	require.NoError(t, proto.Unmarshal(blob, decoded.SetState))
 	read, err := decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, values, read)
+	require.ElementsMatch(t, values, read)
 
 	require.NoError(t, decoded.Update(ctx, Mutation[K]{Remove: values[:1]}))
 	read, err = decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, values[1:], read)
+	require.ElementsMatch(t, values[1:], read)
 }
 
 func TestSetStoresValues(t *testing.T) {
