@@ -77,45 +77,56 @@ func (g *WorkerGroup) recordHeartbeat(
 	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
 	// Use the minimum allowed timeout for now.
 	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
+
 	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
 		leaseDuration: leaseDuration,
 	}); err != nil {
 		return nil, err
 	}
+
 	for _, heartbeat := range req.GetFrontendRequest().GetWorkerHeartbeat() {
 		mutation, err := activityBindingMutation(heartbeat)
 		if err != nil {
 			return nil, err
 		}
+
 		if err := g.applyActivityBindings(ctx, heartbeat.GetWorkerInstanceKey(), mutation); err != nil {
 			return nil, err
 		}
 	}
+
 	return nil, nil
 }
 
-// activityBindingMutation turns one worker's reported bindings into a mutation, keeping the last
-// operation on each token.
+// activityBindingMutation turns one worker's reported bindings into a mutation. The bindings are applied
+// in order, so only the last operation on each task token matters.
 func activityBindingMutation(heartbeat *workerpb.WorkerHeartbeat) (set.Mutation[string], error) {
-	var mutation set.Mutation[string]
-	added := make(map[string]bool)
+	lastOperation := make(map[string]workerpb.TaskBinding_Operation)
+
 	for _, binding := range heartbeat.GetActivityInfo().GetDelta().GetBindings() {
-		op := binding.GetOperation()
-		if op != workerpb.TaskBinding_OPERATION_ADD && op != workerpb.TaskBinding_OPERATION_REMOVE {
+		operation := binding.GetOperation()
+		if operation != workerpb.TaskBinding_OPERATION_ADD && operation != workerpb.TaskBinding_OPERATION_REMOVE {
 			continue
 		}
+
 		if heartbeat.GetWorkerInstanceKey() == "" || len(binding.GetTaskToken()) == 0 {
-			return mutation, serviceerror.NewInvalidArgument("activity binding requires a worker instance key and task token")
+			return set.Mutation[string]{}, serviceerror.NewInvalidArgument("activity binding requires a worker instance key and task token")
 		}
-		added[string(binding.GetTaskToken())] = op == workerpb.TaskBinding_OPERATION_ADD
+
+		token := string(binding.GetTaskToken())
+		// A later operation on the same token replaces an earlier one.
+		lastOperation[token] = operation
 	}
-	for token, add := range added {
-		if add {
+
+	var mutation set.Mutation[string]
+	for token, operation := range lastOperation {
+		if operation == workerpb.TaskBinding_OPERATION_ADD {
 			mutation.Add = append(mutation.Add, token)
 		} else {
 			mutation.Remove = append(mutation.Remove, token)
 		}
 	}
+
 	return mutation, nil
 }
 
@@ -124,17 +135,20 @@ func (g *WorkerGroup) applyActivityBindings(ctx chasm.MutableContext, workerKey 
 	if mutation.IsEmpty() {
 		return nil
 	}
+
 	activities, ok := g.ActivitiesPerWorker[workerKey]
 	if !ok {
 		// Optimization: delay creating a worker until it has any activities.
 		if len(mutation.Add) == 0 {
 			return nil
 		}
+
 		if g.ActivitiesPerWorker == nil {
 			g.ActivitiesPerWorker = make(chasm.Map[string, set.Set[string]])
 		}
 		activities = chasm.NewComponentField(ctx, set.NewStringSet())
 		g.ActivitiesPerWorker[workerKey] = activities
 	}
+
 	return activities.Get(ctx).Update(ctx, mutation)
 }
