@@ -67,7 +67,7 @@ import (
 	replicationapi "go.temporal.io/server/service/history/api/replication"
 	"go.temporal.io/server/service/history/api/replicationadmin"
 	"go.temporal.io/server/service/history/api/requestcancelworkflow"
-	"go.temporal.io/server/service/history/api/rescheduleactivities"
+	"go.temporal.io/server/service/history/api/rescheduleactivitytasks"
 	"go.temporal.io/server/service/history/api/resetactivity"
 	"go.temporal.io/server/service/history/api/resetstickytaskqueue"
 	"go.temporal.io/server/service/history/api/resetworkflow"
@@ -700,7 +700,7 @@ func (e *historyEngineImpl) RescheduleActivityTasks(
 	namespaceID namespace.ID,
 	tokens []*tokenspb.Task,
 ) error {
-	return rescheduleactivities.Invoke(ctx, namespaceID, tokens, e.shardContext, e.workflowConsistencyChecker)
+	return rescheduleactivitytasks.Invoke(ctx, namespaceID, tokens, e.shardContext, e.workflowConsistencyChecker)
 }
 
 // RespondActivityTaskCanceled completes an activity task failure.

@@ -1,4 +1,4 @@
-package rescheduleactivities
+package rescheduleactivitytasks
 
 import (
 	"context"
@@ -25,8 +25,8 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 )
 
-// failedAttempt holds what the completion metrics need about an attempt, captured before RetryActivity resets it.
-type failedAttempt struct {
+// rescheduledAttempt holds what the completion metrics need about an attempt, captured before RetryActivity resets it.
+type rescheduledAttempt struct {
 	token              *tokenspb.Task
 	taskQueue          string
 	startedTime        time.Time
@@ -35,9 +35,9 @@ type failedAttempt struct {
 }
 
 // Invoke reschedules attempts of one workflow's activities after their worker's lease expires. Like
-// respondactivitytaskfailed.Invoke, it fails each attempt with a retryable failure, but it updates the workflow once
-// for the whole batch. Attempts that already ended are skipped. Every token must belong to the same workflow
-// execution.
+// respondactivitytaskfailed.Invoke, it reschedules each attempt by failing it with a retryable failure, but it
+// updates the workflow once for the whole batch. Attempts that already ended are skipped. Every token must belong to
+// the same workflow execution.
 func Invoke(
 	ctx context.Context,
 	namespaceID namespace.ID,
@@ -59,7 +59,7 @@ func Invoke(
 		return err
 	}
 
-	var attempts []failedAttempt
+	var attempts []rescheduledAttempt
 	var workflowTypeName string
 	var hasTimeSkippingClockOffset bool
 	var versioningBehavior enumspb.VersioningBehavior
@@ -78,7 +78,7 @@ func Invoke(
 
 			postActions := &api.UpdateWorkflowAction{}
 			for _, token := range tokens {
-				attempt, ok, err := failAttempt(shard, mutableState, token)
+				attempt, ok, err := rescheduleAttempt(shard, mutableState, token)
 				if err != nil {
 					return nil, err
 				}
@@ -133,12 +133,12 @@ func InvokeStandalone(
 	return err
 }
 
-// failAttempt fails token's attempt if it is still running. It returns false if the attempt already ended.
-func failAttempt(
+// rescheduleAttempt reschedules token's attempt if it is still running. It returns false if the attempt already ended.
+func rescheduleAttempt(
 	shard historyi.ShardContext,
 	mutableState historyi.MutableState,
 	token *tokenspb.Task,
-) (failedAttempt, bool, error) {
+) (rescheduledAttempt, bool, error) {
 	scheduledEventID := token.GetScheduledEventId()
 	ai, activityRunning := mutableState.GetActivityInfo(scheduledEventID)
 	// The cached mutable state can be stale in some extreme Cassandra failure cases.
@@ -146,13 +146,13 @@ func failAttempt(
 		metrics.StaleMutableStateCounter.With(shard.GetMetricsHandler()).Record(
 			1,
 			metrics.OperationTag(metrics.HistoryRescheduleActivityTasksScope))
-		return failedAttempt{}, false, consts.ErrStaleState
+		return rescheduledAttempt{}, false, consts.ErrStaleState
 	}
 	if !activityRunning || api.IsActivityTaskNotFoundForToken(token, ai, nil) {
-		return failedAttempt{}, false, nil
+		return rescheduledAttempt{}, false, nil
 	}
 
-	attempt := failedAttempt{
+	attempt := rescheduledAttempt{
 		token:              token,
 		taskQueue:          ai.TaskQueue,
 		startedTime:        timestamp.TimeValue(ai.GetStartedTime()),
@@ -162,7 +162,7 @@ func failAttempt(
 	mutableState.RecordLastActivityCompleteTime(ai)
 	retryState, err := mutableState.RetryActivity(ai, failure)
 	if err != nil {
-		return failedAttempt{}, false, err
+		return rescheduledAttempt{}, false, err
 	}
 	if retryState != enumspb.RETRY_STATE_IN_PROGRESS {
 		// No retries are left, so the activity fails.
@@ -174,7 +174,7 @@ func failAttempt(
 			consts.IdentityHistoryService,
 			nil,
 		); err != nil {
-			return failedAttempt{}, false, err
+			return rescheduledAttempt{}, false, err
 		}
 		attempt.closed = true
 	}
@@ -187,7 +187,7 @@ func recordMetrics(
 	workflowTypeName string,
 	hasTimeSkippingClockOffset bool,
 	versioningBehavior enumspb.VersioningBehavior,
-	attempt failedAttempt,
+	attempt rescheduledAttempt,
 ) {
 	workflow.RecordActivityCompletionMetrics(
 		shard,

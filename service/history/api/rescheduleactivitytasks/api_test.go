@@ -1,4 +1,4 @@
-package rescheduleactivities
+package rescheduleactivitytasks
 
 import (
 	"testing"
@@ -102,7 +102,7 @@ func retryableLeaseExpiredFailure() gomock.Matcher {
 	})
 }
 
-func TestInvokeFailsRunningAttemptsInOneUpdate(t *testing.T) {
+func TestInvokeReschedulesRunningAttemptsInOneUpdate(t *testing.T) {
 	env := newTestEnv(t, true)
 	first := env.expectActivity(5, 1)
 	second := env.expectActivity(7, 3)
