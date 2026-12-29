@@ -300,7 +300,7 @@ func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext, numShar
 	namespaceID := ctx.ExecutionKey().NamespaceID
 	serializer := tasktoken.NewSerializer()
 	tokensByShard := make(map[int32][]recoveryToken)
-	for _, field := range g.ActivitySets {
+	for _, field := range g.ActivitiesPerWorker {
 		bindings, err := field.Get(ctx).Read(ctx)
 		if err != nil {
 			return err
@@ -321,7 +321,7 @@ func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext, numShar
 		}
 	}
 	// After expiry the batches own recovery. Release the source nodes in this transaction.
-	g.ActivitySets = nil
+	g.ActivitiesPerWorker = nil
 	if len(tokensByShard) == 0 {
 		return nil
 	}
