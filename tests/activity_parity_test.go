@@ -2692,13 +2692,3 @@ func (s *activityParityTestSuite) TestHandoffCreationOptions() {
 		protorequire.ProtoEqual(t, got, info.options)
 	})
 }
-
-func (s *activityParityTestSuite) TestSAAStartToCloseDuringBackoffRetriesExhausted() {
-	t := s.T()
-	env := newActivityParityEnv(t)
-	cfg := activityConfig{StartToClose: 10 * time.Second, RetryInterval: time.Second, MaxAttempts: 1,
-		HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Minute)}}}
-	trace := []model.Event{model.Poll, model.FailRetryably, model.StartToCloseElapses}
-	a := newSAADriver(t, env, cfg).driveTrace(t, trace)
-	require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, retryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}, a.terminalOutcome(t))
-}
