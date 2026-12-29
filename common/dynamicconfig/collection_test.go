@@ -233,11 +233,11 @@ func (s *collectionSuite) TestGetStructuredSettingWithDurationOverflow() {
 		{name: "integer seconds", input: int64(overflowingSeconds)},
 		{name: "floating-point seconds", input: float64(overflowingSeconds)},
 	} {
-		s.T().Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func() {
 			input := map[string]any{"Timeout": tc.input, "Count": 2}
-			require.ErrorContains(t, setting.Validate(input), "seconds out of range")
+			s.Require().ErrorContains(setting.Validate(input), "seconds out of range")
 			s.client.SetValue(setting.Key().String(), input)
-			require.Equal(t, def, get())
+			s.Require().Equal(def, get())
 		})
 	}
 }
