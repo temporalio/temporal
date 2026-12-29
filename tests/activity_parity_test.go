@@ -1449,86 +1449,129 @@ func (s *activityParityTestSuite) TestHandoff() {
 			})
 		})
 
+		options := &activitypb.HandoffOptions{
+			StartToHandoffTimeout: durationpb.New(time.Minute),
+			HandoffToCloseTimeout: durationpb.New(time.Hour),
+		}
+		testCases := []struct {
+			name       string
+			configured bool
+			trace      []model.Event
+		}{
+			{name: "AddBeforeHandoff", trace: []model.Event{model.Poll}},
+			{name: "AddAfterHandoff", trace: []model.Event{model.Poll, model.Handoff}},
+			{name: "EditBeforeHandoff", configured: true, trace: []model.Event{model.Poll}},
+			{name: "EditAfterHandoff", configured: true, trace: []model.Event{model.Poll, model.Handoff}},
+		}
+
+		checkUpdates := func(
+			t *testing.T,
+			env *testcore.TestEnv,
+			a parityActivity,
+			workflowID, runID, activityID string,
+			handoffEnabled dynamicconfig.NamespaceBoolSetting,
+			describe func() *activitypb.ActivityExecutionInfo,
+		) {
+			t.Helper()
+			before := describe()
+			token := a.taskResponse().GetTaskToken()
+			ctx := testcontext.For(t)
+			update := func(options *activitypb.ActivityOptions, restore bool, paths ...string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error) {
+				request := &workflowservice.UpdateActivityExecutionOptionsRequest{
+					Namespace: env.Namespace().String(), WorkflowId: workflowID, ActivityId: activityID, RunId: runID,
+					ActivityOptions: options, RestoreOriginal: restore,
+				}
+				if !restore {
+					request.UpdateMask = &fieldmaskpb.FieldMask{Paths: paths}
+				}
+				return env.FrontendClient().UpdateActivityExecutionOptions(ctx, request)
+			}
+			setHandoffEnabled := func(enabled bool) {
+				env.GetTestCluster().OverrideDynamicConfig(t, handoffEnabled, []dynamicconfig.ConstrainedValue{
+					{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: enabled},
+				})
+			}
+
+			response, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "handoff_options")
+			require.NoError(t, err)
+			require.NotNil(t, response.GetActivityOptions().GetHandoffOptions().GetRetryPolicy())
+
+			// Existing executions remain editable after disablement, including nested policy replacement.
+			setHandoffEnabled(false)
+			_, err = update(&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{
+				HeartbeatTimeout: durationpb.New(time.Minute),
+				RetryPolicy:      &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3},
+			}}, false, "handoffOptions.heartbeatTimeout", "handoffOptions.retryPolicy")
+			require.NoError(t, err)
+			require.EqualValues(t, 3, describe().GetHandoffOptions().GetRetryPolicy().GetMaximumAttempts())
+
+			_, err = update(&activitypb.ActivityOptions{}, false, "handoff_options")
+			require.NoError(t, err)
+			removed := describe()
+			require.Nil(t, removed.GetHandoffOptions())
+			require.Zero(t, removed.GetHandoffAttempt())
+
+			_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "handoff_options")
+			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+			require.Nil(t, describe().GetHandoffOptions())
+
+			setHandoffEnabled(true)
+			_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "handoff_options")
+			require.NoError(t, err)
+			_, err = update(nil, true)
+			require.NoError(t, err)
+
+			restored := describe()
+			protorequire.ProtoEqual(t, before.GetHandoffOptions(), restored.GetHandoffOptions())
+			require.Equal(t, before.GetAttempt(), restored.GetAttempt())
+			require.Equal(t, before.GetHandedOff(), restored.GetHandedOff())
+			protorequire.ProtoEqual(t, before.GetHandoffTime(), restored.GetHandoffTime())
+
+			// Complete using the original worker token after every presence and policy change.
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: token,
+			})
+			require.NoError(t, err)
+			require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}, a.terminalOutcome(t))
+		}
+
 		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-			for _, testCase := range []struct {
-				name                  string
-				configured, handedOff bool
-			}{
-				{name: "AddBeforeHandoff"},
-				{name: "AddAfterHandoff", handedOff: true},
-				{name: "EditBeforeHandoff", configured: true},
-				{name: "EditAfterHandoff", configured: true, handedOff: true},
-			} {
-				s.Run(testCase.name, func(s *activityParityTestSuite) {
+			for _, tc := range testCases {
+				s.Run(tc.name, func(s *activityParityTestSuite) {
 					t := s.T()
 					env := newActivityParityEnv(t)
 					cfg := activityConfig{}
-					options := &activitypb.HandoffOptions{
-						StartToHandoffTimeout: durationpb.New(time.Minute),
-						HandoffToCloseTimeout: durationpb.New(time.Hour),
-					}
-					if testCase.configured {
+					if tc.configured {
 						cfg.HandoffOptions = options
 					}
-					trace := []model.Event{model.Poll}
-					if testCase.handedOff {
-						trace = append(trace, model.Handoff)
-					}
-					a := newSAADriver(t, env, cfg).driveTrace(t, trace)
-					before := a.describe(t).GetInfo()
-					token := a.taskResponse().GetTaskToken()
-					ctx := testcontext.For(t)
-
-					update := func(options *activitypb.ActivityOptions, paths ...string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error) {
-						return env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-							Namespace: env.Namespace().String(), ActivityId: a.activityID, RunId: a.runID,
-							ActivityOptions: options, UpdateMask: &fieldmaskpb.FieldMask{Paths: paths},
-						})
-					}
-
-					response, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, "handoff_options")
-					require.NoError(t, err)
-					require.NotNil(t, response.GetActivityOptions().GetHandoffOptions().GetRetryPolicy())
-
-					// Existing executions remain editable after disablement, including nested policy replacement.
-					env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
-					_, err = update(&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{
-						HeartbeatTimeout: durationpb.New(time.Minute),
-						RetryPolicy:      &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3},
-					}}, "handoffOptions.heartbeatTimeout", "handoffOptions.retryPolicy")
-					require.NoError(t, err)
-					require.EqualValues(t, 3, a.describe(t).GetInfo().GetHandoffOptions().GetRetryPolicy().GetMaximumAttempts())
-
-					_, err = update(&activitypb.ActivityOptions{}, "handoff_options")
-					require.NoError(t, err)
-					removed := a.describe(t).GetInfo()
-					require.Nil(t, removed.GetHandoffOptions())
-					require.Zero(t, removed.GetHandoffAttempt())
-
-					_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, "handoff_options")
-					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-					require.Nil(t, a.describe(t).GetInfo().GetHandoffOptions())
-
-					env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true}})
-					_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, "handoff_options")
-					require.NoError(t, err)
-					_, err = env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-						Namespace: env.Namespace().String(), ActivityId: a.activityID, RunId: a.runID, RestoreOriginal: true,
+					a := newSAADriver(t, env, cfg).driveTrace(t, tc.trace)
+					checkUpdates(t, env, a, "", a.runID, a.activityID, activity.StandaloneHandoffEnabled, func() *activitypb.ActivityExecutionInfo {
+						return a.describe(t).GetInfo()
 					})
-					require.NoError(t, err)
-
-					restored := a.describe(t).GetInfo()
-					protorequire.ProtoEqual(t, before.GetHandoffOptions(), restored.GetHandoffOptions())
-					require.Equal(t, before.GetAttempt(), restored.GetAttempt())
-					require.Equal(t, before.GetHandedOff(), restored.GetHandedOff())
-					protorequire.ProtoEqual(t, before.GetHandoffTime(), restored.GetHandoffTime())
-
-					// Complete using the original worker token after every presence and policy change.
-					_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
-						Namespace: env.Namespace().String(), TaskToken: token,
+				})
+			}
+		})
+		s.Run(chasmWorkflowActivity.name, func(s *activityParityTestSuite) {
+			for _, tc := range testCases {
+				if !tc.configured {
+					// Workflow activities must be scheduled with handoff options to use CHASM.
+					continue
+				}
+				s.Run(tc.name, func(s *activityParityTestSuite) {
+					t := s.T()
+					env := newActivityParityEnv(t)
+					a := newWFADriver(t, env, activityConfig{HandoffOptions: options}).driveTrace(t, tc.trace)
+					checkUpdates(t, env, a, a.workflowID, a.runID, a.activityID, dynamicconfig.WorkflowActivityHandoffEnabled, func() *activitypb.ActivityExecutionInfo {
+						info := a.pendingActivityInfo(t)
+						require.NotNil(t, info)
+						return &activitypb.ActivityExecutionInfo{
+							Attempt:        info.GetAttempt(),
+							HandoffAttempt: info.GetHandoffAttempt(),
+							HandoffOptions: info.GetActivityOptions().GetHandoffOptions(),
+							HandedOff:      info.GetHandedOff(),
+							HandoffTime:    info.GetHandoffTime(),
+						}
 					})
-					require.NoError(t, err)
-					require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}, a.terminalOutcome(t))
 				})
 			}
 		})
