@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/serviceerror"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
+	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -88,6 +90,130 @@ func TestRecordHeartbeatHandlerReconnect(t *testing.T) {
 	require.Equal(t, workerstatepb.WORKER_GROUP_STATUS_INACTIVE, old.component.Status)
 }
 
+func TestRecordHeartbeatHandlerAppliesActivityBindings(t *testing.T) {
+	t.Parallel()
+	b := newBindingTester(t)
+
+	require.NoError(t, b.send(workerHeartbeat("worker-1", addBinding("a"), addBinding("b"))))
+	require.ElementsMatch(t, []string{"a", "b"}, b.read("worker-1"))
+
+	// Workers are independent. A worker that ends up with no activities gets no set.
+	require.NoError(t, b.send(workerHeartbeat("worker-2", addBinding("a"), removeBinding("a"))))
+	require.Empty(t, b.read("worker-2"))
+	require.ElementsMatch(t, []string{"a", "b"}, b.read("worker-1"))
+
+	require.NoError(t, b.send(workerHeartbeat("worker-1", removeBinding("a"), addBinding("c"))))
+	require.ElementsMatch(t, []string{"b", "c"}, b.read("worker-1"))
+
+	// A binding without a worker key or task token is rejected.
+	require.ErrorAs(t, b.send(workerHeartbeat("", addBinding("d"))), new(*serviceerror.InvalidArgument))
+	require.ErrorAs(t, b.send(workerHeartbeat("worker-1", addBinding(""))), new(*serviceerror.InvalidArgument))
+	require.ElementsMatch(t, []string{"b", "c"}, b.read("worker-1"))
+}
+
+func TestRecordHeartbeatHandlerAppliesLastOperationOnEachToken(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		bindings []*workerpb.TaskBinding
+		want     []string
+	}{
+		{name: "add then remove", bindings: []*workerpb.TaskBinding{addBinding("t"), removeBinding("t")}, want: []string{"other"}},
+		{name: "remove then add", bindings: []*workerpb.TaskBinding{removeBinding("t"), addBinding("t")}, want: []string{"other", "t"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			b := newBindingTester(t)
+			require.NoError(t, b.send(workerHeartbeat("worker", addBinding("other"))))
+
+			require.NoError(t, b.send(workerHeartbeat("worker", tc.bindings...)))
+			require.ElementsMatch(t, tc.want, b.read("worker"))
+		})
+	}
+}
+
+func TestRecordHeartbeatHandlerAppliesEveryWorkerInRequest(t *testing.T) {
+	t.Parallel()
+	b := newBindingTester(t)
+
+	require.NoError(t, b.send(
+		workerHeartbeat("worker-1", addBinding("a")),
+		workerHeartbeat("worker-2", addBinding("b"), addBinding("c")),
+	))
+	require.ElementsMatch(t, []string{"a"}, b.read("worker-1"))
+	require.ElementsMatch(t, []string{"b", "c"}, b.read("worker-2"))
+}
+
+func TestRecordHeartbeatHandlerRejectsWholeRequest(t *testing.T) {
+	t.Parallel()
+	b := newBindingTester(t)
+	require.NoError(t, b.send(workerHeartbeat("worker-1", addBinding("a"))))
+
+	// worker-1's change is valid and comes first, but worker-2's bad binding fails the whole request.
+	err := b.send(
+		workerHeartbeat("worker-1", addBinding("b")),
+		workerHeartbeat("worker-2", addBinding("")),
+	)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+
+	require.ElementsMatch(t, []string{"a"}, b.read("worker-1"))
+	require.Empty(t, b.read("worker-2"))
+}
+
+// bindingTester sends heartbeats with activity bindings to one worker group and reads back each worker's set.
+type bindingTester struct {
+	t   *testing.T
+	h   *handler
+	ctx context.Context
+}
+
+func newBindingTester(t *testing.T) *bindingTester {
+	t.Helper()
+	h, ctx, _, _ := newHeartbeatTestHandler(t)
+	return &bindingTester{t: t, h: h, ctx: ctx}
+}
+
+// send records one heartbeat request carrying the given workers' heartbeats.
+func (b *bindingTester) send(heartbeats ...*workerpb.WorkerHeartbeat) error {
+	b.t.Helper()
+	request := newGroupHeartbeatRequest("group")
+	request.FrontendRequest.WorkerHeartbeat = heartbeats
+	_, err := b.h.RecordHeartbeat(b.ctx, request)
+	return err
+}
+
+// read returns the task tokens stored for worker, or nil if it has no set.
+func (b *bindingTester) read(worker string) []string {
+	b.t.Helper()
+	ref := chasm.NewComponentRef[*WorkerGroup](chasm.ExecutionKey{NamespaceID: "namespace-id", BusinessID: "group"})
+	tokens, err := chasm.ReadComponent(b.ctx, ref, func(g *WorkerGroup, ctx chasm.Context, _ chasm.NoValue) ([]string, error) {
+		activities, ok := g.ActivitiesPerWorker[worker]
+		if !ok {
+			return nil, nil
+		}
+		return activities.Get(ctx).Read(ctx)
+	}, nil)
+	require.NoError(b.t, err)
+	return tokens
+}
+
+func workerHeartbeat(worker string, bindings ...*workerpb.TaskBinding) *workerpb.WorkerHeartbeat {
+	return &workerpb.WorkerHeartbeat{
+		WorkerInstanceKey: worker,
+		ActivityInfo: &workerpb.WorkerActivityInfo{
+			Report: &workerpb.WorkerActivityInfo_Delta{Delta: &workerpb.TaskBindingDelta{Bindings: bindings}},
+		},
+	}
+}
+
+func addBinding(token string) *workerpb.TaskBinding {
+	return &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: []byte(token)}
+}
+
+func removeBinding(token string) *workerpb.TaskBinding {
+	return &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_REMOVE, TaskToken: []byte(token)}
+}
+
 func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtest.Engine, *clock.EventTimeSource) {
 	t.Helper()
 	h := newHandler()
@@ -97,6 +223,7 @@ func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtes
 	}
 	registry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+	require.NoError(t, registry.Register(set.NewNilLibrary()))
 	require.NoError(t, registry.Register(newLibrary(h, config)))
 	timeSource := clock.NewEventTimeSource().Update(time.Unix(1000, 0).UTC())
 	engine := chasmtest.NewEngine(t, registry,

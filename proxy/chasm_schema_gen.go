@@ -76,7 +76,9 @@ var chasmComponents = map[uint32]*chasmComponent{
 	2396281733: {
 		fqn:     "worker.group",
 		newData: func() proto.Message { return &workerpb.WorkerGroupState{} },
-		fields:  map[string]chasmField{},
+		fields: map[string]chasmField{
+			"ActivitiesPerWorker": {kind: chasmFieldUntyped},
+		},
 	},
 	2628858954: {
 		fqn:     "scheduler.invoker",
