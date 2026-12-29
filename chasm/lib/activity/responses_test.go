@@ -177,6 +177,69 @@ func TestEagerActivityTaskDataSnapshotsState(t *testing.T) {
 	require.Equal(t, "endpoint", response.GetPropagatedNexusSerializationContext().GetEndpoint())
 }
 
+func TestWorkerStartToCloseTimeout(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                           string
+		scheduleToClose, startToClose  *durationpb.Duration
+		handoffOptions                 *apiactivitypb.HandoffOptions
+		expectedWorkerStartToCloseTime time.Duration
+	}{
+		{
+			name:                           "unset uses schedule-to-close",
+			scheduleToClose:                durationpb.New(time.Minute),
+			handoffOptions:                 &apiactivitypb.HandoffOptions{},
+			expectedWorkerStartToCloseTime: time.Minute,
+		},
+		{
+			name:                           "zero uses schedule-to-close",
+			scheduleToClose:                durationpb.New(time.Minute),
+			startToClose:                   durationpb.New(0),
+			handoffOptions:                 &apiactivitypb.HandoffOptions{},
+			expectedWorkerStartToCloseTime: time.Minute,
+		},
+		{
+			name:                           "configured value is unchanged",
+			scheduleToClose:                durationpb.New(time.Minute),
+			startToClose:                   durationpb.New(10 * time.Second),
+			handoffOptions:                 &apiactivitypb.HandoffOptions{},
+			expectedWorkerStartToCloseTime: 10 * time.Second,
+		},
+		{
+			name: "phase timeouts alone leave it disabled",
+			handoffOptions: &apiactivitypb.HandoffOptions{
+				StartToHandoffTimeout: durationpb.New(time.Minute),
+				HandoffToCloseTimeout: durationpb.New(time.Minute),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			a, ctx := newHandoffRetryTestActivity(t)
+			a.ScheduleToCloseTimeout = tc.scheduleToClose
+			a.StartToCloseTimeout = tc.startToClose
+			a.HandoffOptions = tc.handoffOptions
+			attempt := a.LastAttempt.Get(ctx)
+			attempt.Count = 1
+			attempt.StartRequestId = "request-id"
+
+			response, err := a.GenerateRecordActivityTaskStartedResponse(ctx, "namespace")
+			require.NoError(t, err)
+			attributes := response.GetScheduledEvent().GetActivityTaskScheduledEventAttributes()
+			require.Equal(t, tc.expectedWorkerStartToCloseTime, attributes.GetStartToCloseTimeout().AsDuration())
+
+			eager, err := a.eagerActivityTaskData(ctx, eagerActivityTaskRequest{requestID: "request-id"})
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedWorkerStartToCloseTime, eager.startToCloseTimeout.AsDuration())
+
+			// The server-side timeout stays disabled when it is not configured.
+			protorequire.ProtoEqual(t, tc.startToClose, a.GetStartToCloseTimeout())
+		})
+	}
+}
+
 func TestBuildActivityExecutionInfoHandoff(t *testing.T) {
 	t.Parallel()
 

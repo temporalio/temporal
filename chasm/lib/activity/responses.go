@@ -86,7 +86,7 @@ func (a *Activity) eagerActivityTaskData(
 		handoffAttempt:                      handoffAttempt,
 		handoffOptions:                      common.CloneProto(a.GetHandoffOptions()),
 		scheduleToCloseTimeout:              common.CloneProto(a.GetScheduleToCloseTimeout()),
-		startToCloseTimeout:                 common.CloneProto(a.GetStartToCloseTimeout()),
+		startToCloseTimeout:                 common.CloneProto(a.workerStartToCloseTimeout()),
 		heartbeatTimeout:                    common.CloneProto(a.GetHeartbeatTimeout()),
 		retryPolicy:                         common.CloneProto(a.GetRetryPolicy()),
 		priority:                            common.CloneProto(a.GetPriority()),
