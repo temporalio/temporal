@@ -643,6 +643,7 @@ func (a *wfaHandle) handoffInfo(t require.TestingT) activityHandoffInfo {
 	}
 
 	return activityHandoffInfo{
+		handoffAttempt:         info.GetHandoffAttempt(),
 		handoffTime:            info.GetHandoffTime(),
 		options:                info.GetActivityOptions().GetHandoffOptions(),
 		handedOff:              info.GetHandedOff(),

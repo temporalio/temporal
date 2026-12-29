@@ -41,6 +41,17 @@ var (
 	workflowActivityImplementations = []activityImplementation{mutableStateWorkflowActivity, chasmWorkflowActivity}
 	// chasmActivityImplementations is for behavior shared by the two CHASM-backed implementations.
 	chasmActivityImplementations = []activityImplementation{chasmWorkflowActivity, standaloneActivity}
+	// explicitHandoffActivityImplementations runs CHASM WFA and SAA with the caller's
+	// handoff options and exact trace.
+	explicitHandoffActivityImplementations = []activityImplementation{
+		{
+			name: chasmWorkflowActivity.name,
+			drive: func(t *testing.T, env *testcore.TestEnv, cfg activityConfig, trace []model.Event) parityActivity {
+				return newWFADriver(t, env, cfg).driveTrace(t, trace)
+			},
+		},
+		standaloneActivity,
+	}
 	// saaAndMutableStateWFAImplementations covers behavior such as eager dispatch that both implementations support.
 	saaAndMutableStateWFAImplementations = []activityImplementation{mutableStateWorkflowActivity, standaloneActivity}
 )

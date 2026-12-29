@@ -187,6 +187,7 @@ type activityInfo struct {
 
 // activityHandoffInfo is handoff metadata projected from an activity's Describe response.
 type activityHandoffInfo struct {
+	handoffAttempt         int32
 	handoffTime            *timestamppb.Timestamp
 	options                *activitypb.HandoffOptions
 	handedOff              bool

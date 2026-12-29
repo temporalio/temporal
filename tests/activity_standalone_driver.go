@@ -248,6 +248,7 @@ func (a *saaHandle) observedState(t require.TestingT) activityState {
 func (a *saaHandle) handoffInfo(t require.TestingT) activityHandoffInfo {
 	info := a.describe(t).GetInfo()
 	return activityHandoffInfo{
+		handoffAttempt:         info.GetHandoffAttempt(),
 		handoffTime:            info.GetHandoffTime(),
 		options:                info.GetHandoffOptions(),
 		handedOff:              info.GetHandedOff(),
