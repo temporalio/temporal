@@ -41,6 +41,8 @@ var (
 	workflowActivityImplementations = []activityImplementation{mutableStateWorkflowActivity, chasmWorkflowActivity}
 	// chasmActivityImplementations is for behavior shared by the two CHASM-backed implementations.
 	chasmActivityImplementations = []activityImplementation{chasmWorkflowActivity, standaloneActivity}
+	// saaAndMutableStateWFAImplementations covers behavior such as eager dispatch that both implementations support.
+	saaAndMutableStateWFAImplementations = []activityImplementation{mutableStateWorkflowActivity, standaloneActivity}
 )
 
 // runParity drives the same trace through each implementation in its own subtest and hands the

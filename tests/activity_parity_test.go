@@ -71,8 +71,8 @@ func (s *activityParityTestSuite) TestEagerActivityStartParity() {
 		RetryInterval: activityShortDispatchDelay,
 	}
 
-	// Both implementations return the first task already started. A retry of that task must then
-	// return to the ordinary Matching dispatch path before its second attempt starts.
+	// Eager dispatch returns the first task already started. The second attempt must go through
+	// ordinary Matching dispatch.
 	trace := []model.Event{
 		model.Heartbeat,
 		model.FailRetryably,
@@ -81,11 +81,9 @@ func (s *activityParityTestSuite) TestEagerActivityStartParity() {
 		model.Complete,
 	}
 
-	s.Run(mutableStateWorkflowActivity.name, func(s *activityParityTestSuite) {
-		newWFADriver(s.T(), env, cfg).driveTrace(s.T(), trace)
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		newSAADriver(s.T(), env, cfg).driveTrace(s.T(), trace)
+	s.runParity(saaAndMutableStateWFAImplementations, env, cfg, trace, func(t *testing.T, a parityActivity) {
+		t.Helper()
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, a.terminalOutcome(t).status)
 	})
 }
 
