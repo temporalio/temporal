@@ -20,7 +20,9 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/testcontext"
 	"google.golang.org/protobuf/proto"
@@ -44,14 +46,15 @@ func (s *localExecutionSuite) TestCompletesInCommandOrder() {
 		scheduleActivityForLocalExecution(queue),
 		completeActivityForLocalExecution("activity", result),
 		&commandpb.Command{
-			CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER,
+			CommandType:     enumspb.COMMAND_TYPE_RECORD_MARKER,
+			ActivationIndex: proto.Int32(0),
 			Attributes: &commandpb.Command_RecordMarkerCommandAttributes{
 				RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "between-local-steps"},
 			},
 		},
 		startLocalExecutionTimer(time.Nanosecond),
 		&commandpb.Command{
-			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, LocalExecutionActivationIndex: 2,
+			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, ActivationIndex: proto.Int32(1),
 			Attributes: &commandpb.Command_LocalExecutionTimerFiredCommandAttributes{
 				LocalExecutionTimerFiredCommandAttributes: &commandpb.LocalExecutionTimerFiredCommandAttributes{
 					FireTimeOffset: durationpb.New(time.Nanosecond), TimerId: "timer",
@@ -88,9 +91,39 @@ func (s *localExecutionSuite) TestCompletesInCommandOrder() {
 	resultEvent := events[6].GetActivityTaskCompletedEventAttributes()
 	require.Equal(t, events[5].GetEventId(), resultEvent.GetStartedEventId())
 	require.True(t, result.Equal(resultEvent.GetResult()))
-	activations := events[3].GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata().GetLocalExecutionActivations()
-	require.Equal(t, []int64{events[6].GetEventId()}, activations[0].GetEventIds())
-	require.Equal(t, []int64{events[9].GetEventId()}, activations[1].GetEventIds())
+	protorequire.ProtoEqual(t, request.GetSdkMetadata(), events[3].GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata())
+	for i, event := range events {
+		switch i {
+		case 6:
+			require.Equal(t, proto.Int32(0), event.ActivationIndex)
+		case 9:
+			require.Equal(t, proto.Int32(1), event.ActivationIndex)
+		default:
+			require.Nil(t, event.ActivationIndex)
+		}
+	}
+}
+
+func (s *localExecutionSuite) TestStoresOpaqueSDKMetadata() {
+	t := s.T()
+	env, queue, execution, task := startLocalExecutionWorkflow(t)
+	outcome := completeActivityForLocalExecution("activity", payloads.EncodeString("found"))
+	outcome.ActivationIndex = proto.Int32(7)
+	request := localExecutionCompletion(env, task,
+		scheduleActivityForLocalExecution(queue), outcome, completeLocalExecutionWorkflow())
+	request.SdkMetadata = &sdkpb.WorkflowTaskCompletedMetadata{
+		CoreUsedFlags: []uint32{42},
+		LocalExecutionActivations: []*sdkpb.WorkflowTaskCompletedMetadata_LocalExecutionActivation{
+			{WorkflowTime: timestamppb.New(task.GetStartedTime().AsTime().Add(-time.Second))},
+		},
+	}
+	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
+	require.NoError(t, err)
+
+	events := localExecutionHistory(t, env, execution)
+	protorequire.ProtoEqual(t, request.GetSdkMetadata(), events[3].GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata())
+	require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, events[6].GetEventType())
+	require.Equal(t, outcome.ActivationIndex, events[6].ActivationIndex)
 }
 
 func (s *localExecutionSuite) TestCancelsInSameTask() {
@@ -102,7 +135,7 @@ func (s *localExecutionSuite) TestCancelsInSameTask() {
 		cancelLocalExecutionTimer(),
 		requestLocalExecutionActivityCancellation("activity"),
 		&commandpb.Command{
-			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED, LocalExecutionActivationIndex: 1,
+			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED, ActivationIndex: proto.Int32(0),
 			Attributes: &commandpb.Command_LocalExecutionActivityResolvedCommandAttributes{
 				LocalExecutionActivityResolvedCommandAttributes: &commandpb.LocalExecutionActivityResolvedCommandAttributes{
 					ActivityId: "activity", LastAttempt: localExecutionAttempt(1), ResolutionTimeOffset: durationpb.New(0),
@@ -128,15 +161,19 @@ func (s *localExecutionSuite) TestCancelsInSameTask() {
 	canceled := events[len(events)-2]
 	require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED, cancelRequested.GetEventType())
 	require.Equal(t, cancelRequested.GetEventId(), canceled.GetActivityTaskCanceledEventAttributes().GetLatestCancelRequestedEventId())
-	require.Equal(t, []int64{canceled.GetEventId()},
-		events[3].GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata().GetLocalExecutionActivations()[0].GetEventIds())
+	require.Equal(t, proto.Int32(0), canceled.ActivationIndex)
+	for _, event := range events {
+		if event.GetEventType() == enumspb.EVENT_TYPE_TIMER_CANCELED {
+			require.Nil(t, event.ActivationIndex)
+		}
+	}
 }
 
 func (s *localExecutionSuite) TestRecordsCancellationAfterLocalActivityCompletes() {
 	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	outcome := completeActivityForLocalExecution("activity", payloads.EncodeString("done"))
-	outcome.LocalExecutionActivationIndex = 0
+	outcome.ActivationIndex = nil
 	request := localExecutionCompletion(env, task,
 		scheduleActivityForLocalExecution(queue),
 		outcome,
@@ -295,7 +332,6 @@ func (s *localExecutionSuite) TestPreservesRetry() {
 			var token []byte
 			if tc.local {
 				require.Len(t, result.GetAdoptedActivityTasks(), 1)
-				require.EqualValues(t, 5, result.GetAdoptedActivityTasks()[0].GetAttempt())
 				token = result.GetAdoptedActivityTasks()[0].GetTaskToken()
 			} else {
 				require.Empty(t, result.GetAdoptedActivityTasks())
@@ -340,6 +376,7 @@ func (s *localExecutionSuite) TestReportsTerminalFailureWithoutRetryCommands() {
 	require.NotEmpty(t, response.GetWorkflowTask().GetTaskToken())
 	started := events[5].GetActivityTaskStartedEventAttributes()
 	failed := events[6].GetActivityTaskFailedEventAttributes()
+	require.Nil(t, events[6].ActivationIndex)
 	require.EqualValues(t, 5, started.GetAttempt())
 	require.Equal(t, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, failed.GetRetryState())
 }
@@ -472,27 +509,24 @@ func (s *localExecutionSuite) TestPaginatesCommandsOverFourMiB() {
 	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), final)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), 1)
-	require.EqualValues(t, 5, response.GetAdoptedActivityTasks()[0].GetAttempt())
+	require.Equal(t, "activity", response.GetAdoptedActivityTasks()[0].GetActivityId())
 	require.NotEmpty(t, response.GetAdoptedActivityTasks()[0].GetTaskToken())
 
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), final)
 	require.ErrorAs(t, err, new(*serviceerror.NotFound))
 
-	var resultIDs []int64
-	var activationIDs []int64
-	for _, event := range localExecutionHistory(t, env, execution) {
-		switch event.GetEventType() {
-		case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
-			resultIDs = append(resultIDs, event.GetEventId())
-		case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
-			activations := event.GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata().GetLocalExecutionActivations()
-			require.Len(t, activations, 1)
-			activationIDs = activations[0].GetEventIds()
-		default:
+	events := localExecutionHistory(t, env, execution)
+	protorequire.ProtoEqual(t, final.GetSdkMetadata(), events[3].GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata())
+	var outcomes int
+	for _, event := range events {
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED {
+			outcomes++
+			require.Equal(t, proto.Int32(0), event.ActivationIndex)
+		} else {
+			require.Nil(t, event.ActivationIndex)
 		}
 	}
-	require.Len(t, resultIDs, completed)
-	require.Equal(t, resultIDs, activationIDs)
+	require.Equal(t, completed, outcomes)
 }
 
 func (s *localExecutionSuite) TestPaginatesHandoffsOverFourMiB() {
@@ -541,8 +575,10 @@ func (s *localExecutionSuite) TestPaginatesHandoffsOverFourMiB() {
 	require.Len(t, response.GetAdoptedActivityTasks(), handoffCount)
 	for i, adopted := range response.GetAdoptedActivityTasks() {
 		require.Equal(t, schedules[i].GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().GetActivityId(), adopted.GetActivityId())
-		require.EqualValues(t, 5, adopted.GetAttempt())
 		require.NotEmpty(t, adopted.GetTaskToken())
+		token, err := tasktoken.NewSerializer().Deserialize(adopted.GetTaskToken())
+		require.NoError(t, err)
+		require.EqualValues(t, 5, token.GetAttempt())
 	}
 }
 
@@ -940,7 +976,7 @@ func scheduleActivityForLocalExecution(queue *taskqueuepb.TaskQueue) *commandpb.
 
 func completeActivityForLocalExecution(activityID string, result *commonpb.Payloads) *commandpb.Command {
 	return &commandpb.Command{
-		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED, LocalExecutionActivationIndex: 1,
+		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED, ActivationIndex: proto.Int32(0),
 		Attributes: &commandpb.Command_LocalExecutionActivityResolvedCommandAttributes{
 			LocalExecutionActivityResolvedCommandAttributes: &commandpb.LocalExecutionActivityResolvedCommandAttributes{
 				ActivityId: activityID, LastAttempt: localExecutionAttempt(1), ResolutionTimeOffset: durationpb.New(0),

@@ -11,7 +11,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
-	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -32,8 +31,6 @@ type localExecutionCommands struct {
 	activities                 map[string]int64
 	handoffs                   []localExecutionActivityHandoff
 	timers                     map[string]int64
-	activations                []*sdkpb.WorkflowTaskCompletedMetadata_LocalExecutionActivation
-	lastActivation             int32
 	undeliveredOutcome         bool
 }
 
@@ -42,16 +39,15 @@ type localExecutionActivityHandoff struct {
 	attributes       *commandpb.LocalExecutionActivityHandoff
 }
 
-func usesLocalExecution(commands []*commandpb.Command, metadata *sdkpb.WorkflowTaskCompletedMetadata) bool {
+func usesLocalExecution(commands []*commandpb.Command) bool {
 	for _, cmd := range commands {
 		if _, local := localExecutionCommandOffset(cmd); local ||
-			cmd.GetLocalExecutionActivationIndex() != 0 ||
 			cmd.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY ||
 			cmd.GetCommandType() == enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED {
 			return true
 		}
 	}
-	return len(metadata.GetLocalExecutionActivations()) != 0
+	return false
 }
 
 func localExecutionCommandOffset(cmd *commandpb.Command) (*durationpb.Duration, bool) {
@@ -75,47 +71,27 @@ func localExecutionRequestID(workflowTaskToken []byte) string {
 
 func prepareLocalExecution(
 	commands []*commandpb.Command,
-	request *workflowservice.RespondWorkflowTaskCompletedRequest,
+	taskToken []byte,
 	task *historyi.WorkflowTaskInfo,
 	completed *historypb.HistoryEvent,
 	ms historyi.MutableState,
 ) (*localExecutionCommands, *workflowTaskFailedCause) {
-	if !usesLocalExecution(commands, request.GetSdkMetadata()) {
+	if !usesLocalExecution(commands) {
 		return nil, nil
 	}
 	if !task.LocalWorkflowExecution || ms.IsWorkflowExecutionStatusPaused() {
 		return nil, localExecutionRejection("local workflow execution is not enabled for this Workflow Task")
 	}
-	attrs := completed.GetWorkflowTaskCompletedEventAttributes()
-	if attrs == nil || task.StartedTime.IsZero() {
+	if completed.GetWorkflowTaskCompletedEventAttributes() == nil || task.StartedTime.IsZero() {
 		return nil, localExecutionRejection("local execution commands require a persisted Workflow Task completion")
-	}
-
-	completedTime := completed.GetEventTime().AsTime()
-	metadata := attrs.GetSdkMetadata()
-	activations := metadata.GetLocalExecutionActivations()
-	previous := task.StartedTime
-	for _, activation := range activations {
-		t := activation.GetWorkflowTime()
-		if t.CheckValid() != nil || t.AsTime().Before(previous) ||
-			t.AsTime().After(completedTime) || len(activation.GetEventIds()) != 0 {
-			return nil, localExecutionRejection("invalid local execution activation metadata")
-		}
-		previous = t.AsTime()
-	}
-	if len(activations) > 0 {
-		// Clone shared metadata before recording outcome event IDs.
-		attrs.SdkMetadata = proto.CloneOf(metadata)
-		activations = attrs.SdkMetadata.GetLocalExecutionActivations()
 	}
 
 	return &localExecutionCommands{
 		startedTime:   task.StartedTime,
-		completedTime: completedTime,
-		requestID:     localExecutionRequestID(request.GetTaskToken()),
+		completedTime: completed.GetEventTime().AsTime(),
+		requestID:     localExecutionRequestID(taskToken),
 		activities:    make(map[string]int64),
 		timers:        make(map[string]int64),
-		activations:   activations,
 	}, nil
 }
 
@@ -185,25 +161,6 @@ func (handler *workflowTaskCompletedHandler) addActivityCancelRequested(
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, err)
 	}
 	return event, ai, nil
-}
-
-func (handler *workflowTaskCompletedHandler) recordLocalExecutionOutcome(
-	index int32,
-	event *historypb.HistoryEvent,
-) error {
-	s := handler.localExecution
-	if index == 0 {
-		s.undeliveredOutcome = true
-		return nil
-	}
-	if event == nil || index < 1 || int(index) > len(s.activations) ||
-		index < s.lastActivation || index > s.lastActivation+1 {
-		return handler.badLocalExecution("invalid local execution activation index")
-	}
-	activation := s.activations[index-1]
-	activation.EventIds = append(activation.EventIds, event.GetEventId())
-	s.lastActivation = index
-	return nil
 }
 
 func (handler *workflowTaskCompletedHandler) pendingLocalExecutionActivity(id string) (*persistencespb.ActivityInfo, error) {
@@ -402,9 +359,7 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionCommand(ctx con
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED:
 		return handler.handleLocalExecutionTimerStarted(ctx, command.GetLocalExecutionTimerStartedCommandAttributes())
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED:
-		return handler.handleLocalExecutionTimerCanceled(
-			ctx, command.GetLocalExecutionTimerCanceledCommandAttributes(), command.GetLocalExecutionActivationIndex(),
-		)
+		return handler.handleLocalExecutionTimerCanceled(ctx, command.GetLocalExecutionTimerCanceledCommandAttributes())
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED:
 		event, err = handler.handleLocalExecutionActivityResolved(command.GetLocalExecutionActivityResolvedCommandAttributes())
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED:
@@ -412,9 +367,11 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionCommand(ctx con
 	default:
 		return nil, handler.badLocalExecution("unexpected local execution command")
 	}
-	index := command.GetLocalExecutionActivationIndex()
-	if err == nil && !handler.stopProcessing && (event != nil || index != 0) {
-		err = handler.recordLocalExecutionOutcome(index, event)
+	if err == nil && !handler.stopProcessing && event != nil {
+		event.ActivationIndex = command.ActivationIndex
+		if command.ActivationIndex == nil {
+			handler.localExecution.undeliveredOutcome = true
+		}
 	}
 	return event, err
 }
@@ -434,18 +391,13 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionTimerStarted(
 func (handler *workflowTaskCompletedHandler) handleLocalExecutionTimerCanceled(
 	ctx context.Context,
 	attr *commandpb.LocalExecutionTimerCanceledCommandAttributes,
-	activationIndex int32,
 ) (*historypb.HistoryEvent, error) {
 	startedID, tracked := handler.localExecution.timers[attr.GetTimerId()]
 	timer, pending := handler.mutableState.GetUserTimerInfo(attr.GetTimerId())
 	if !tracked || !pending || timer.GetStartedEventId() != startedID {
 		return nil, handler.badLocalExecution("only a pending timer started locally in this completion can be canceled by a local timer cancellation")
 	}
-	event, err := handler.handleCommandCancelTimer(ctx, &commandpb.CancelTimerCommandAttributes{TimerId: attr.GetTimerId()})
-	if err == nil && !handler.stopProcessing && activationIndex != 0 {
-		err = handler.recordLocalExecutionOutcome(activationIndex, event)
-	}
-	return event, err
+	return handler.handleCommandCancelTimer(ctx, &commandpb.CancelTimerCommandAttributes{TimerId: attr.GetTimerId()})
 }
 
 func (handler *workflowTaskCompletedHandler) cancelTimer(
@@ -463,9 +415,6 @@ func (handler *workflowTaskCompletedHandler) cancelTimer(
 
 func (handler *workflowTaskCompletedHandler) finishLocalExecution() (workflowTaskResponseMutation, error) {
 	s := handler.localExecution
-	if int(s.lastActivation) != len(s.activations) {
-		return nil, handler.badLocalExecution("local execution activation is missing an outcome")
-	}
 	workflowRunning := handler.mutableState.IsWorkflowExecutionRunning()
 	var adopted []*workflowservice.RespondWorkflowTaskCompletedResponse_AdoptedActivityTask
 	for _, handoff := range s.handoffs {
@@ -595,6 +544,6 @@ func (handler *workflowTaskCompletedHandler) adoptedActivityTask(
 		return nil, err
 	}
 	return &workflowservice.RespondWorkflowTaskCompletedResponse_AdoptedActivityTask{
-		ActivityId: ai.GetActivityId(), Attempt: ai.GetAttempt(), TaskToken: token,
+		ActivityId: ai.GetActivityId(), TaskToken: token,
 	}, nil
 }

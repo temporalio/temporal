@@ -293,14 +293,6 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	if s == nil {
 		return handler.applyCommand(ctx, command, msgs)
 	}
-	if command.GetLocalExecutionActivationIndex() != 0 {
-		switch command.GetCommandType() {
-		case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED,
-			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED:
-		default:
-			return nil, handler.badLocalExecution("only local execution outcomes can supply an activation index")
-		}
-	}
 	var eventTime time.Time
 	if offset, local := localExecutionCommandOffset(command); local {
 		t, ok := s.offsetTime(offset)
