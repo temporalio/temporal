@@ -10,10 +10,6 @@ import (
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
 )
 
-type Value interface {
-	string
-}
-
 type Mutation[K comparable] struct {
 	Add    []K
 	Remove []K
@@ -37,8 +33,8 @@ type set[K comparable] struct {
 	*setpb.SetState
 }
 
-func New[K Value]() Set[K] {
-	return newSet[K]()
+func NewStringSet() Set[string] {
+	return newSet[string]()
 }
 
 func newSet[K comparable]() *set[K] {
@@ -49,9 +45,13 @@ func (s *set[K]) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
 }
 
-// Update applies a mutation to the set.
-// If a value is present in both the Add and Remove lists, the value is removed.
+// Update applies a batch of additions and removals to the set. Adding an existing value
+// or removing an absent value has no effect. A value in both lists is removed.
 func (s *set[K]) Update(_ chasm.MutableContext, mutation Mutation[K]) error {
+	if mutation.IsEmpty() {
+		return nil
+	}
+
 	values := make(map[K][]byte, len(s.Values)+len(mutation.Add))
 
 	for _, data := range s.Values {

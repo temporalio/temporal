@@ -2,6 +2,7 @@ package set
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -71,7 +72,7 @@ func TestStringSetUpdate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := &chasm.MockMutableContext{}
-			s := New[string]()
+			s := NewStringSet()
 			require.NoError(t, s.Update(ctx, Mutation[string]{Add: tc.initial}))
 
 			require.NoError(t, s.Update(ctx, tc.mutation))
@@ -108,7 +109,7 @@ func TestStringSetPersistsArbitraryBytes(t *testing.T) {
 }
 
 // testRoundTrip checks that values survive storage, in the order they were added, and that a duplicate is ignored.
-func testRoundTrip[K Value](t *testing.T, values ...K) {
+func testRoundTrip[K comparable](t *testing.T, values ...K) {
 	t.Helper()
 	ctx := &chasm.MockMutableContext{}
 	s := newSet[K]()
@@ -133,6 +134,17 @@ func TestSetStoresValues(t *testing.T) {
 	testRoundTrip(t, "b", "", "a")
 }
 
+func TestEmptyMutationLeavesSetUnchanged(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	s := newSet[string]()
+	require.NoError(t, s.Update(ctx, Mutation[string]{Add: []string{"a", "b", "c", "d"}}))
+	before := slices.Clone(s.Values)
+
+	require.NoError(t, s.Update(ctx, Mutation[string]{}))
+	require.Equal(t, before, s.Values)
+}
+
 func TestSetRejectsUnsupportedTypes(t *testing.T) {
 	t.Parallel()
 	ctx := &chasm.MockMutableContext{}
@@ -151,6 +163,6 @@ func TestLibraryRegistersEveryValueType(t *testing.T) {
 		registered = append(registered, component.GoType())
 	}
 	require.ElementsMatch(t, []reflect.Type{
-		reflect.TypeOf(New[string]()),
+		reflect.TypeOf(NewStringSet()),
 	}, registered)
 }
