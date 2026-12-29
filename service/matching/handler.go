@@ -2,7 +2,6 @@ package matching
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -644,23 +643,7 @@ func (h *Handler) RecordWorkerHeartbeat(
 	nsName := h.namespaceName(nsID)
 	principal := headers.GetPrincipal(ctx)
 
-	heartbeats := request.GetHeartbeartRequest().GetWorkerHeartbeat()
-	// Keep task tokens out of the worker metadata that DescribeWorker and ListWorkers return.
-	var metadataOnly []*workerpb.WorkerHeartbeat
-	for i, heartbeat := range heartbeats {
-		if heartbeat.GetActivityInfo() == nil {
-			continue
-		}
-		if metadataOnly == nil {
-			metadataOnly = slices.Clone(heartbeats)
-		}
-		metadataOnly[i] = common.CloneProto(heartbeat)
-		metadataOnly[i].ActivityInfo = nil
-	}
-	if metadataOnly != nil {
-		heartbeats = metadataOnly
-	}
-	h.workersRegistry.RecordWorkerHeartbeats(nsID, nsName, principal, heartbeats)
+	h.workersRegistry.RecordWorkerHeartbeats(nsID, nsName, principal, request.GetHeartbeartRequest().GetWorkerHeartbeat())
 	return &matchingservice.RecordWorkerHeartbeatResponse{}, nil
 }
 

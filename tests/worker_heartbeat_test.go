@@ -50,10 +50,11 @@ func (s *workerHeartbeatSuite) TestVersionedHeartbeatAcknowledgment() {
 	}
 	send := func(version int64, ack []byte, adds []*workerpb.TaskBinding) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 		return env.FrontendClient().RecordWorkerHeartbeat(t.Context(), &workflowservice.RecordWorkerHeartbeatRequest{
-			Namespace: env.Namespace().String(), ResourceId: tv.WorkflowID(),
+			Namespace: env.Namespace().String(), ResourceId: "worker:" + tv.WorkflowID(),
 			Version: &workerpb.HeartbeatVersion{CurrentVersion: version, LastAckToken: ack},
 			WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
 				WorkerInstanceKey: tv.WorkerInstanceKey(), TaskQueue: tv.TaskQueue().GetName(),
+				HostInfo: &workerpb.WorkerHostInfo{WorkerGroupingKey: tv.WorkflowID()},
 				ActivityInfo: &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
 					Delta: &workerpb.TaskBindingDelta{Bindings: adds},
 				}},
@@ -190,13 +191,14 @@ func (s *workerHeartbeatSuite) TestExpiryReschedulesActivity() {
 	heartbeat, err := frontend.RecordWorkerHeartbeat(ctx, &workflowservice.RecordWorkerHeartbeatRequest{
 		Namespace:        namespace,
 		Identity:         firstWorker,
-		ResourceId:       groupKey,
+		ResourceId:       "worker:" + groupKey,
 		Version:          &workerpb.HeartbeatVersion{CurrentVersion: 1},
 		HeartbeatTimeout: durationpb.New(lease),
 		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
 			WorkerInstanceKey: firstWorker,
 			WorkerIdentity:    firstWorker,
 			TaskQueue:         tv.TaskQueue().GetName(),
+			HostInfo:          &workerpb.WorkerHostInfo{WorkerGroupingKey: groupKey},
 			ActivityInfo: &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
 				Delta: &workerpb.TaskBindingDelta{Bindings: []*workerpb.TaskBinding{{
 					Operation: workerpb.TaskBinding_OPERATION_ADD,

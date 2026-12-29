@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -7935,6 +7936,8 @@ func (wh *WorkflowHandler) ListWorkflowRules(
 
 // RecordWorkerHeartbeat updates the metadata registry and, when enabled,
 // forwards durable heartbeats to the worker state machine.
+// Both updates must succeed for the heartbeat to be acknowledged.
+// A failure in either update does not cancel the other.
 func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	ctx context.Context, request *workflowservice.RecordWorkerHeartbeatRequest,
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
@@ -7947,78 +7950,92 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 		return nil, err
 	}
 
-	versioned := request.GetVersion() != nil
-	var durableResponse *workflowservice.RecordWorkerHeartbeatResponse
 	var durableErr error
+	var durableResponse *workflowservice.RecordWorkerHeartbeatResponse
 	var wg sync.WaitGroup
 	if wh.config.EnableDurableWorkerHeartbeats(namespaceName.String()) {
+		// Renew the durable lease even if the in-memory registry update fails.
 		wg.Go(func() {
 			defer log.CapturePanic(wh.logger, &durableErr)
 			durableResponse, durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
 		})
 	}
 
-	_, matchingErr := wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
+	_, err = wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
 		NamespaceId:       namespaceID.String(),
-		HeartbeartRequest: request,
+		HeartbeartRequest: withoutActivityInfo(request),
 	})
 	wg.Wait()
-	if matchingErr != nil && (!versioned || durableErr == nil) {
-		return nil, matchingErr
+	if err != nil {
+		return nil, err
 	}
 	if durableErr != nil {
 		return nil, durableErr
 	}
-	if versioned && durableResponse != nil {
+	// The worker group's response acknowledges the heartbeat's version.
+	if durableResponse != nil {
 		return durableResponse, nil
 	}
+
 	return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 }
 
-// recordDurableWorkerHeartbeats reports binding changes and renews the shared lease.
+// withoutActivityInfo returns the request without task tokens. Matching doesn't need them,
+// and DescribeWorker and ListWorkers must not return them.
+func withoutActivityInfo(request *workflowservice.RecordWorkerHeartbeatRequest) *workflowservice.RecordWorkerHeartbeatRequest {
+	if !slices.ContainsFunc(request.GetWorkerHeartbeat(), func(heartbeat *workerpb.WorkerHeartbeat) bool {
+		return heartbeat.GetActivityInfo() != nil
+	}) {
+		return request
+	}
+	request = common.CloneProto(request)
+	for _, heartbeat := range request.GetWorkerHeartbeat() {
+		heartbeat.ActivityInfo = nil
+	}
+	return request
+}
+
+// recordDurableWorkerHeartbeats renews the shared lease for the workers in the request.
+// It also records their activity bindings and returns the worker group's response.
 func (wh *WorkflowHandler) recordDurableWorkerHeartbeats(ctx context.Context, namespaceID string, request *workflowservice.RecordWorkerHeartbeatRequest) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 	heartbeats := request.GetWorkerHeartbeat()
-	groupingKey := ""
-	versioned := request.GetVersion() != nil
-	if versioned {
-		groupingKey = request.GetResourceId()
-		if groupingKey == "" {
-			return nil, serviceerror.NewInvalidArgument("versioned worker heartbeat requires a grouping key")
-		}
-	} else if len(heartbeats) != 0 {
-		groupingKey = heartbeats[0].GetHostInfo().GetWorkerGroupingKey()
+	if len(heartbeats) == 0 {
+		return nil, nil
 	}
-	for _, heartbeat := range heartbeats {
-		key := heartbeat.GetHostInfo().GetWorkerGroupingKey()
-		if key != groupingKey && (key != "" || !versioned) {
+	// TODO: Move the grouping key to the root of RecordWorkerHeartbeatRequest
+	// so workers in the same request cannot have different grouping keys.
+	groupingKey := heartbeats[0].GetHostInfo().GetWorkerGroupingKey()
+	for _, heartbeat := range heartbeats[1:] {
+		if heartbeat.GetHostInfo().GetWorkerGroupingKey() != groupingKey {
 			return nil, serviceerror.NewInvalidArgument("worker heartbeats must have the same grouping key")
 		}
 	}
+	// Handle older SDKs that don't set a grouping key.
 	if groupingKey == "" {
 		return nil, nil
 	}
 	response, err := wh.workerClient.RecordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{
 		NamespaceId:       namespaceID,
-		FrontendRequest:   newDurableHeartbeatRequest(request, groupingKey),
+		FrontendRequest:   newLivenessHeartbeatRequest(request, groupingKey),
 		WorkerGroupingKey: groupingKey,
 	})
 	return response.GetFrontendResponse(), err
 }
 
-// Omit the metadata used only by Matching to reduce copying and RPC size.
-func newDurableHeartbeatRequest(
+// Omit worker metadata to reduce copying and RPC size.
+func newLivenessHeartbeatRequest(
 	request *workflowservice.RecordWorkerHeartbeatRequest,
 	groupingKey string,
 ) *workflowservice.RecordWorkerHeartbeatRequest {
 	heartbeats := request.GetWorkerHeartbeat()
 	groupRequest := &workflowservice.RecordWorkerHeartbeatRequest{
-		Namespace:        request.GetNamespace(),
-		Identity:         request.GetIdentity(),
-		ResourceId:       groupingKey,
-		WorkerHeartbeat:  make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
-		Version:          request.GetVersion(),
-		HeartbeatTimeout: request.GetHeartbeatTimeout(),
+		Namespace:       request.GetNamespace(),
+		Identity:        request.GetIdentity(),
+		ResourceId:      groupingKey,
+		WorkerHeartbeat: make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
 	}
+	groupRequest.Version = request.GetVersion()
+	groupRequest.HeartbeatTimeout = request.GetHeartbeatTimeout()
 	for _, heartbeat := range heartbeats {
 		groupRequest.WorkerHeartbeat = append(groupRequest.WorkerHeartbeat, &workerpb.WorkerHeartbeat{
 			WorkerInstanceKey: heartbeat.GetWorkerInstanceKey(),
