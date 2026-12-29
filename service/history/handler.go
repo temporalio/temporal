@@ -476,7 +476,7 @@ func (h *Handler) ForceRescheduleActivities(
 			workflowTokens[j] = tokens[i]
 		}
 		if err := reschedule(indexes, func() error {
-			return engine.RescheduleActivities(ctx, namespaceID, workflowTokens)
+			return engine.RescheduleActivityTasks(ctx, namespaceID, workflowTokens)
 		}); err != nil {
 			return nil, err
 		}

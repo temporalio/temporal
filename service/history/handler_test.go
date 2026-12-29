@@ -163,7 +163,7 @@ func TestForceRescheduleActivities(t *testing.T) {
 			}
 			var calls []any
 			for _, call := range tc.workflowCalls {
-				calls = append(calls, engine.EXPECT().RescheduleActivities(gomock.Any(), namespace.ID(namespaceID), gomock.Any()).DoAndReturn(
+				calls = append(calls, engine.EXPECT().RescheduleActivityTasks(gomock.Any(), namespace.ID(namespaceID), gomock.Any()).DoAndReturn(
 					func(_ context.Context, _ namespace.ID, tokens []*tokenspb.Task) error {
 						require.Len(t, tokens, len(call.tokens))
 						for i := range tokens {
