@@ -84,13 +84,19 @@ func (g *WorkerGroup) recordHeartbeat(
 		return nil, err
 	}
 
-	for _, heartbeat := range req.GetFrontendRequest().GetWorkerHeartbeat() {
+	// Check every worker's bindings before applying any, so that a bad binding rejects the whole request.
+	heartbeats := req.GetFrontendRequest().GetWorkerHeartbeat()
+	mutations := make([]set.Mutation[string], len(heartbeats))
+	for i, heartbeat := range heartbeats {
 		mutation, err := activityBindingMutation(heartbeat)
 		if err != nil {
 			return nil, err
 		}
+		mutations[i] = mutation
+	}
 
-		if err := g.applyActivityBindings(ctx, heartbeat.GetWorkerInstanceKey(), mutation); err != nil {
+	for i, heartbeat := range heartbeats {
+		if err := g.applyActivityBindings(ctx, heartbeat.GetWorkerInstanceKey(), mutations[i]); err != nil {
 			return nil, err
 		}
 	}
