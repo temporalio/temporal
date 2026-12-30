@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -25,8 +26,11 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+	wciiface "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/adminservicemock/v1"
+	chasmspb "go.temporal.io/server/api/chasm/v1"
 	commonspb "go.temporal.io/server/api/common/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -36,9 +40,12 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/api/visibilityservice/v1"
 	"go.temporal.io/server/chasm"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/workercontroller"
+	workercontrollerpb "go.temporal.io/server/chasm/lib/workercontroller/gen/workercontrollerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	clientmocks "go.temporal.io/server/client"
 	historyclient "go.temporal.io/server/client/history"
@@ -59,7 +66,9 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/resourcetest"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
+	"go.temporal.io/server/common/searchattribute/sadefs"
 	serviceerror2 "go.temporal.io/server/common/serviceerror"
 	test "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/historyrequire"
@@ -219,6 +228,7 @@ func (s *adminHandlerSuite) SetupTest() {
 		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
 		nil, // metricsHandler
+		nil, // wciClient
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
 		nsreplication.NewDefaultDeliveryPolicy(),
@@ -3447,5 +3457,174 @@ func (s *adminHandlerSuite) TestDeleteWorkflowExecutionNamespaceResolution() {
 			s.Require().NoError(err)
 			protorequire.ProtoEqual(s.T(), &adminservice.DeleteWorkflowExecutionResponse{}, resp)
 		})
+	}
+}
+
+type fakeWCIClient struct {
+	workercontrollerpb.WorkerControllerInstanceServiceClient
+	req *workercontrollerpb.MigrateToWorkflowRequest
+	err error
+	// Instance ID to its CHASM describe result; a missing ID is NotFound.
+	described map[string]*workercontrollerpb.DescribeWorkerControllerInstanceResponse
+}
+
+func (f *fakeWCIClient) DescribeWorkerControllerInstance(_ context.Context, req *workercontrollerpb.DescribeWorkerControllerInstanceRequest, _ ...grpc.CallOption) (*workercontrollerpb.DescribeWorkerControllerInstanceResponse, error) {
+	if resp, ok := f.described[req.GetInstanceId()]; ok {
+		return resp, nil
+	}
+	return nil, serviceerror.NewNotFound("no CHASM instance")
+}
+
+func (f *fakeWCIClient) MigrateToWorkflow(_ context.Context, req *workercontrollerpb.MigrateToWorkflowRequest, _ ...grpc.CallOption) (*workercontrollerpb.MigrateToWorkflowResponse, error) {
+	f.req = req
+	return &workercontrollerpb.MigrateToWorkflowResponse{}, f.err
+}
+
+func (s *adminHandlerSuite) TestListWorkerControllerInstances() {
+	visibility := chasm.NewMockVisibilityManager(s.controller)
+	ctx := chasm.NewVisibilityManagerContext(context.Background(), visibility)
+	start := time.Now().UTC().Truncate(time.Second)
+	lastUpdate := start.Add(time.Minute)
+	memo, err := payload.Encode(&workercontrollerpb.WorkerControllerInstanceMemo{
+		DeploymentName: "dep", BuildId: "build", CreateTime: timestamppb.New(start), LastUpdateTime: timestamppb.New(lastUpdate),
+	})
+	s.NoError(err)
+	keyword := func(v string) *commonpb.Payload { return sadefs.MustEncodeValue(v, enumspb.INDEXED_VALUE_TYPE_KEYWORD) }
+
+	var gotQuery string
+	visibility.EXPECT().ListExecutions(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ reflect.Type, req *chasm.ListExecutionsRequest) (*visibilityservice.ListChasmExecutionsResponse, error) {
+			gotQuery = req.Query
+			s.Equal(s.namespace.String(), req.NamespaceName)
+			s.Equal(10, req.PageSize, "capped to VisibilityMaxPageSize")
+			return &visibilityservice.ListChasmExecutionsResponse{
+				Executions: []*chasmspb.VisibilityExecutionInfo{{
+					BusinessId: "wci-id",
+					RunId:      "run",
+					StartTime:  timestamppb.New(start),
+					ChasmSearchAttributes: &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
+						"WorkerControllerInstanceStatus": keyword("Running"),
+						"WCIValidationStatus":            keyword("Succeeded"),
+						"WCIComputeProviders":            sadefs.MustEncodeValue([]string{"aws-lambda"}, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST),
+						"WorkerDeploymentName":           keyword("dep"),
+						"WorkerDeploymentVersion":        keyword("dep:build"),
+					}},
+					ChasmMemo: memo,
+				}},
+				NextPageToken: []byte("next"),
+			}, nil
+		}).Times(2)
+
+	resp, err := s.handler.ListWorkerControllerInstances(ctx, &adminservice.ListWorkerControllerInstancesRequest{Namespace: s.namespace.String(), PageSize: 1000})
+	s.NoError(err)
+	s.Equal(workercontroller.RunningListQuery, gotQuery)
+	s.Equal(append([]byte{wciListPhaseCHASM}, "next"...), resp.GetNextPageToken())
+	s.Len(resp.GetInstances(), 1)
+	got := resp.GetInstances()[0]
+	s.Equal("wci-id", got.GetInstanceId())
+	s.Equal("run", got.GetRunId())
+	s.Equal("Running", got.GetStatus())
+	s.Equal("Succeeded", got.GetValidationStatus())
+	s.Equal([]string{"aws-lambda"}, got.GetComputeProviders())
+	s.Equal("dep", got.GetDeploymentName())
+	s.Equal("dep:build", got.GetDeploymentVersion())
+	s.Equal(start, got.GetStartTime().AsTime())
+	s.Nil(got.GetCloseTime())
+	s.Equal(start, got.GetCreateTime().AsTime())
+	s.Equal(lastUpdate, got.GetLastUpdateTime().AsTime())
+	s.Equal("chasm", got.GetBackend())
+
+	_, err = s.handler.ListWorkerControllerInstances(ctx, &adminservice.ListWorkerControllerInstancesRequest{
+		Namespace: s.namespace.String(), Query: "WorkerDeploymentName = 'dep'",
+	})
+	s.NoError(err)
+	s.Equal("WorkerDeploymentName = 'dep'", gotQuery)
+
+	_, err = s.handler.ListWorkerControllerInstances(ctx, &adminservice.ListWorkerControllerInstancesRequest{})
+	var invalid *serviceerror.InvalidArgument
+	s.ErrorAs(err, &invalid)
+}
+
+// The last CHASM page hands over to the workflow phase, unless the query is custom.
+func (s *adminHandlerSuite) TestListWorkerControllerInstancesPhaseBoundary() {
+	visibility := chasm.NewMockVisibilityManager(s.controller)
+	ctx := chasm.NewVisibilityManagerContext(context.Background(), visibility)
+	visibility.EXPECT().ListExecutions(gomock.Any(), gomock.Any(), gomock.Any()).Return(&visibilityservice.ListChasmExecutionsResponse{}, nil).Times(2)
+
+	resp, err := s.handler.ListWorkerControllerInstances(ctx, &adminservice.ListWorkerControllerInstancesRequest{Namespace: s.namespace.String()})
+	s.NoError(err)
+	s.Equal([]byte{wciListPhaseWorkflow}, resp.GetNextPageToken())
+
+	resp, err = s.handler.ListWorkerControllerInstances(ctx, &adminservice.ListWorkerControllerInstancesRequest{
+		Namespace: s.namespace.String(), Query: "WorkerDeploymentName = 'dep'",
+	})
+	s.NoError(err)
+	s.Nil(resp.GetNextPageToken(), "a custom query lists CHASM only")
+}
+
+// Workflow rows: a WCI running on CHASM is listed there instead; one migrating to the workflow and session WCIs
+// aside, the rest are listed with backend workflow.
+func (s *adminHandlerSuite) TestListWorkerControllerInstancesWorkflowPhase() {
+	versionMemo := func(build string) *commonpb.Memo {
+		field, err := sdk.PreferProtoDataConverter.ToPayload(&wciiface.WorkerControllerInstanceMemo{DeploymentName: "dep", BuildId: build})
+		s.NoError(err)
+		return &commonpb.Memo{Fields: map[string]*commonpb.Payload{wciiface.WorkerControllerInstanceMemoField: field}}
+	}
+	run := func(id, build string) *workflowpb.WorkflowExecutionInfo {
+		return &workflowpb.WorkflowExecutionInfo{Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: id + "-run"}, Memo: versionMemo(build)}
+	}
+	session := wciclient.GenerateSessionWorkerControllerInstanceWorkflowID("dep", "b9", "session")
+	s.handler.wciClient = &fakeWCIClient{described: map[string]*workercontrollerpb.DescribeWorkerControllerInstanceResponse{
+		"on-chasm":  {Status: workercontroller.StatusRunning},
+		"migrating": {Status: "MigratingToWorkflow"},
+	}}
+	s.mockNamespaceCache.EXPECT().GetNamespace(s.namespace).Return(s.namespaceEntry, nil)
+	s.mockAdminVisibilityMgr.EXPECT().ListWorkflowExecutions(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *manager.ListWorkflowExecutionsRequestV2) (*manager.ListWorkflowExecutionsResponse, error) {
+			s.Equal(wciiface.WorkerControllerInstanceVisibilityBaseListQuery, req.Query)
+			s.Equal([]byte("wf-page"), req.NextPageToken)
+			return &manager.ListWorkflowExecutionsResponse{
+				Executions:    []*workflowpb.WorkflowExecutionInfo{run("workflow-only", "b1"), run("on-chasm", "b2"), run("migrating", "b3"), run(session, "b9")},
+				NextPageToken: []byte("wf-next"),
+			}, nil
+		})
+
+	resp, err := s.handler.ListWorkerControllerInstances(context.Background(), &adminservice.ListWorkerControllerInstancesRequest{
+		Namespace: s.namespace.String(), NextPageToken: append([]byte{wciListPhaseWorkflow}, "wf-page"...),
+	})
+	s.NoError(err)
+	var ids []string
+	for _, instance := range resp.GetInstances() {
+		ids = append(ids, instance.GetInstanceId())
+		s.Equal("workflow", instance.GetBackend())
+		s.Equal(workercontroller.StatusRunning, instance.GetStatus())
+	}
+	s.Equal([]string{"workflow-only", "migrating"}, ids)
+	s.Equal("dep:b1", resp.GetInstances()[0].GetDeploymentVersion())
+	s.Equal(append([]byte{wciListPhaseWorkflow}, "wf-next"...), resp.GetNextPageToken())
+}
+
+// The workflow phase describes each row on history, so its page is capped below the visibility maximum.
+func (s *adminHandlerSuite) TestListWorkerControllerInstancesWorkflowPhasePageSize() {
+	s.handler.wciClient = &fakeWCIClient{}
+	s.handler.config.VisibilityMaxPageSize = dynamicconfig.GetIntPropertyFnFilteredByNamespace(1000)
+	for _, tc := range []struct {
+		requested int32
+		want      int
+	}{
+		{requested: 0, want: wciListWorkflowMaxPageSize},
+		{requested: 50, want: 50},
+		{requested: wciListWorkflowMaxPageSize + 1, want: wciListWorkflowMaxPageSize},
+	} {
+		s.mockNamespaceCache.EXPECT().GetNamespace(s.namespace).Return(s.namespaceEntry, nil)
+		s.mockAdminVisibilityMgr.EXPECT().ListWorkflowExecutions(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, req *manager.ListWorkflowExecutionsRequestV2) (*manager.ListWorkflowExecutionsResponse, error) {
+				s.Equal(tc.want, req.PageSize, "requested %d", tc.requested)
+				return &manager.ListWorkflowExecutionsResponse{}, nil
+			})
+		_, err := s.handler.ListWorkerControllerInstances(context.Background(), &adminservice.ListWorkerControllerInstancesRequest{
+			Namespace: s.namespace.String(), PageSize: tc.requested, NextPageToken: []byte{wciListPhaseWorkflow},
+		})
+		s.NoError(err)
 	}
 }

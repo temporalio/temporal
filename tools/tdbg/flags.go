@@ -31,6 +31,7 @@ var (
 	FlagFrom                       = "from"
 	FlagPrintFullyDetail           = "print-full"
 	FlagPrintJSON                  = "print-json"
+	FlagVerbose                    = "verbose"
 	FlagHeartbeatedWithin          = "heartbeated-within"
 	FlagInputFilename              = "input-filename"
 	FlagOutputFilename             = "output-filename"
@@ -81,6 +82,8 @@ var (
 	FlagJobID                      = "job-id"
 	FlagDecode                     = "decode"
 	FlagScheduleID                 = "schedule-id"
+	FlagWCIDeploymentName          = "deployment-name"
+	FlagBuildID                    = "build-id"
 	FlagScheduleIDAlias            = []string{"sid"}
 	FlagTarget                     = "target"
 	FlagFromVisibility             = "from-visibility"

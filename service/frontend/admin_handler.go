@@ -24,6 +24,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+	wciiface "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/server/api/adminservice/v1"
 	batchspb "go.temporal.io/server/api/batch/v1"
@@ -38,6 +40,8 @@ import (
 	"go.temporal.io/server/chasm"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/workercontroller"
+	workercontrollerpb "go.temporal.io/server/chasm/lib/workercontroller/gen/workercontrollerpb/v1"
 	"go.temporal.io/server/chasm/lib/workflow"
 	serverClient "go.temporal.io/server/client"
 	"go.temporal.io/server/client/admin"
@@ -122,6 +126,7 @@ type (
 		schedulerClient            schedulerpb.SchedulerServiceClient
 		metricsHandler             metrics.Handler
 		namespaceHandler           *namespaceHandler
+		wciClient                  workercontrollerpb.WorkerControllerInstanceServiceClient
 
 		// DEPRECATED: only history service on server side is supposed to
 		// use the following components.
@@ -159,6 +164,7 @@ type (
 		RepairPolicy                        nsreplication.RepairPolicy
 		SchedulerClient                     schedulerpb.SchedulerServiceClient
 		MetricsHandler                      metrics.Handler
+		WCIClient                           workercontrollerpb.WorkerControllerInstanceServiceClient
 
 		// DEPRECATED: only history service on server side is supposed to
 		// use the following components.
@@ -225,6 +231,7 @@ func NewAdminHandler(
 		repairPolicy:               args.RepairPolicy,
 		schedulerClient:            args.SchedulerClient,
 		metricsHandler:             args.MetricsHandler,
+		wciClient:                  args.WCIClient,
 	}
 }
 
@@ -2652,6 +2659,176 @@ func (adh *AdminHandler) MigrateSchedule(ctx context.Context, request *adminserv
 	default:
 		return nil, serviceerror.NewInvalidArgumentf("unknown migration target: %v", request.GetTarget())
 	}
+}
+
+// The first byte of a WCI list page token is the phase: CHASM, then the workflow backend.
+const (
+	wciListPhaseCHASM    byte = 0
+	wciListPhaseWorkflow byte = 1
+)
+
+// wciListWorkflowMaxPageSize bounds the workflow phase, which describes each row on history in turn.
+const wciListWorkflowMaxPageSize = 100
+
+// ListWorkerControllerInstances lists running WCIs on both backends: CHASM, then the workflow. A custom query uses
+// the WCI search attributes, so it lists CHASM only.
+func (adh *AdminHandler) ListWorkerControllerInstances(
+	ctx context.Context,
+	request *adminservice.ListWorkerControllerInstancesRequest,
+) (_ *adminservice.ListWorkerControllerInstancesResponse, retErr error) {
+	defer log.CapturePanic(adh.logger, &retErr)
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if request.GetNamespace() == "" {
+		return nil, errNamespaceNotSet
+	}
+	pageSize := int(request.GetPageSize())
+	if maxPageSize := adh.config.VisibilityMaxPageSize(request.GetNamespace()); pageSize <= 0 || pageSize > maxPageSize {
+		pageSize = maxPageSize
+	}
+	phase, token := wciListPhaseCHASM, []byte(nil)
+	if t := request.GetNextPageToken(); len(t) > 0 {
+		phase, token = t[0], t[1:]
+		if len(token) == 0 {
+			token = nil
+		}
+	}
+	if phase == wciListPhaseWorkflow {
+		return adh.listWorkflowWorkerControllerInstances(ctx, request.GetNamespace(), min(pageSize, wciListWorkflowMaxPageSize), token)
+	}
+
+	query := request.GetQuery()
+	if query == "" {
+		query = workercontroller.RunningListQuery
+	}
+	resp, err := chasm.ListExecutions[*workercontroller.WorkerControllerInstance, *workercontrollerpb.WorkerControllerInstanceMemo](ctx, &chasm.ListExecutionsRequest{
+		NamespaceName: request.GetNamespace(),
+		Query:         query,
+		PageSize:      pageSize,
+		NextPageToken: token,
+	})
+	if err != nil {
+		return nil, err
+	}
+	instances := make([]*adminservice.ListWorkerControllerInstancesResponse_Instance, len(resp.Executions))
+	for i, ex := range resp.Executions {
+		sa := ex.ChasmSearchAttributes
+		status, _ := chasm.SearchAttributeValue(sa, workercontroller.StatusSearchAttribute)
+		validation, _ := chasm.SearchAttributeValue(sa, workercontroller.ValidationStatusSearchAttribute)
+		providers, _ := chasm.SearchAttributeValue(sa, workercontroller.ComputeProvidersSearchAttribute)
+		deploymentName, _ := chasm.SearchAttributeValue(sa, workercontroller.DeploymentNameSearchAttribute)
+		deploymentVersion, _ := chasm.SearchAttributeValue(sa, workercontroller.DeploymentVersionSearchAttribute)
+		instance := &adminservice.ListWorkerControllerInstancesResponse_Instance{
+			InstanceId:           ex.BusinessID,
+			RunId:                ex.RunID,
+			Status:               status,
+			ValidationStatus:     validation,
+			ComputeProviders:     providers,
+			DeploymentName:       deploymentName,
+			DeploymentVersion:    deploymentVersion,
+			StartTime:            timestamppb.New(ex.StartTime),
+			StateTransitionCount: ex.StateTransitionCount,
+			CreateTime:           ex.ChasmMemo.GetCreateTime(),
+			LastUpdateTime:       ex.ChasmMemo.GetLastUpdateTime(),
+			Backend:              wciBackendCHASM,
+		}
+		// chasm.ListExecutions turns a missing close time into the Unix epoch.
+		if !ex.CloseTime.IsZero() && ex.CloseTime.Unix() != 0 {
+			instance.CloseTime = timestamppb.New(ex.CloseTime)
+		}
+		instances[i] = instance
+	}
+	var next []byte
+	switch {
+	case len(resp.NextPageToken) > 0:
+		next = append([]byte{wciListPhaseCHASM}, resp.NextPageToken...)
+	case request.GetQuery() == "":
+		next = []byte{wciListPhaseWorkflow}
+	default:
+	}
+	return &adminservice.ListWorkerControllerInstancesResponse{Instances: instances, NextPageToken: next}, nil
+}
+
+const (
+	wciBackendCHASM    = "chasm"
+	wciBackendWorkflow = "workflow"
+)
+
+// listWorkflowWorkerControllerInstances lists running WCI workflows. One whose WCI is running on CHASM is mid-handover
+// and already listed there; one migrating to the workflow isn't, so it stays.
+func (adh *AdminHandler) listWorkflowWorkerControllerInstances(
+	ctx context.Context,
+	namespaceName string,
+	pageSize int,
+	token []byte,
+) (*adminservice.ListWorkerControllerInstancesResponse, error) {
+	nsEntry, err := adh.namespaceRegistry.GetNamespace(namespace.Name(namespaceName))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := adh.visibilityMgr.ListWorkflowExecutions(ctx, &manager.ListWorkflowExecutionsRequestV2{
+		NamespaceID:   nsEntry.ID(),
+		Namespace:     nsEntry.Name(),
+		PageSize:      pageSize,
+		NextPageToken: token,
+		Query:         wciiface.WorkerControllerInstanceVisibilityBaseListQuery,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var instances []*adminservice.ListWorkerControllerInstancesResponse_Instance
+	for _, ex := range resp.Executions {
+		instanceID := ex.GetExecution().GetWorkflowId()
+		if wciclient.IsSessionWorkerControllerInstanceWorkflowID(instanceID) {
+			continue
+		}
+		onCHASM, err := adh.wciRunningOnCHASM(ctx, nsEntry.ID().String(), instanceID)
+		if err != nil {
+			return nil, err
+		}
+		if onCHASM {
+			continue
+		}
+		instance := &adminservice.ListWorkerControllerInstancesResponse_Instance{
+			InstanceId:           instanceID,
+			RunId:                ex.GetExecution().GetRunId(),
+			Status:               workercontroller.StatusRunning,
+			StartTime:            ex.GetStartTime(),
+			StateTransitionCount: ex.GetStateTransitionCount(),
+			Backend:              wciBackendWorkflow,
+		}
+		// The memo is set shortly after the run starts.
+		if memo, err := wciiface.DecodeWorkerControllerInstanceMemo(ex.GetMemo()); err == nil {
+			instance.DeploymentName = memo.DeploymentName
+			instance.DeploymentVersion = memo.DeploymentName + ":" + memo.BuildId
+			instance.CreateTime = memo.CreateTime
+		}
+		instances = append(instances, instance)
+	}
+	var next []byte
+	if len(resp.NextPageToken) > 0 {
+		next = append([]byte{wciListPhaseWorkflow}, resp.NextPageToken...)
+	}
+	return &adminservice.ListWorkerControllerInstancesResponse{Instances: instances, NextPageToken: next}, nil
+}
+
+func (adh *AdminHandler) wciRunningOnCHASM(ctx context.Context, namespaceID, instanceID string) (bool, error) {
+	resp, err := adh.wciClient.DescribeWorkerControllerInstance(ctx, &workercontrollerpb.DescribeWorkerControllerInstanceRequest{
+		NamespaceId: namespaceID,
+		InstanceId:  instanceID,
+	})
+	if err == nil {
+		return resp.GetStatus() == workercontroller.StatusRunning, nil
+	}
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return false, nil
+	}
+	// ErrClosed crosses gRPC as a plain FailedPrecondition.
+	if precondition, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok && strings.Contains(precondition.Message, workercontroller.ErrClosed.Error()) {
+		return false, nil
+	}
+	return false, err
 }
 
 func (adh *AdminHandler) migrateScheduleToChasm(
