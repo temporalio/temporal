@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 )
 
 // SingletonTaskMode controls how the framework handles a new task of a singleton type
@@ -30,6 +31,7 @@ type (
 		outboundTaskGroup        string            // For grouping on the outbound queue. See [WithTaskGroup] for details.
 		singletonMode            SingletonTaskMode // If non-zero, at most one task of this type may exist per component instance.
 		taskCountMetricThreshold *int              // Nil unless opted in. See [WithTaskCountMetric].
+		outboundTimeout          time.Duration     // Zero uses the outbound queue's default. See [WithOutboundTimeout].
 
 		// Those two fields are initialized when the component is registered to a library.
 		library    namer
@@ -182,6 +184,11 @@ func (rt *RegistrableTask) TaskGroup() string {
 	return rt.outboundTaskGroup
 }
 
+// OutboundTimeout is the task's deadline on the outbound queue; zero means the queue's default.
+func (rt *RegistrableTask) OutboundTimeout() time.Duration {
+	return rt.outboundTimeout
+}
+
 // GoType returns the reflect.Type of the task's Go struct.
 func (rt *RegistrableTask) GoType() reflect.Type {
 	return rt.goType
@@ -242,6 +249,15 @@ func (rt *RegistrableTask) fqType() string {
 func WithTaskGroup(taskgroup string) RegistrableTaskOption {
 	return func(rt *RegistrableTask) {
 		rt.outboundTaskGroup = taskgroup
+	}
+}
+
+// WithOutboundTimeout replaces the outbound queue's default deadline (11 s) for this side-effect task type, for
+// calls that legitimately take longer. It covers loading the component, the call and saving the result, and it
+// holds an outbound worker for as long, so keep it to what the call needs.
+func WithOutboundTimeout(timeout time.Duration) RegistrableTaskOption {
+	return func(rt *RegistrableTask) {
+		rt.outboundTimeout = timeout
 	}
 }
 
