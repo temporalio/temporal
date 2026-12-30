@@ -273,14 +273,18 @@ func helpfulSubcommandFlagError(cCtx *cli.Context, err error, isSubcommand bool)
 	if err == nil {
 		return nil
 	}
-	out, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, err)
+	placementErr := rewriteAsGlobalFlagPlacementError(cCtx, err)
+	out := err
+	if placementErr != nil {
+		out = placementErr
+	}
 	// Mirror urfave/cli's default "Incorrect Usage: ..." behavior, which is
 	// otherwise suppressed when OnUsageError is set.
 	if cCtx != nil && cCtx.App != nil && cCtx.App.Writer != nil {
 		_, _ = fmt.Fprintf(cCtx.App.Writer, "Incorrect Usage: %s\n", out.Error())
 		// A rewritten error already says how to fix the invocation; any other
 		// usage error is followed by the command help, as in the default.
-		if !rewritten && isSubcommand && !cCtx.Command.HideHelp {
+		if placementErr == nil && isSubcommand && !cCtx.Command.HideHelp {
 			_, _ = fmt.Fprintln(cCtx.App.Writer)
 			_ = cli.ShowCommandHelp(cCtx.Lineage()[1], cCtx.Command.Name)
 		}
@@ -288,19 +292,18 @@ func helpfulSubcommandFlagError(cCtx *cli.Context, err error, isSubcommand bool)
 	return out
 }
 
-// rewriteAsGlobalFlagPlacementError returns a friendlier error and true when
-// the urfave/cli "flag provided but not defined: -X" error refers to a flag
-// that is actually defined at the global (app) level. Returns the input error
-// and false in all other cases.
-func rewriteAsGlobalFlagPlacementError(cCtx *cli.Context, err error) (error, bool) {
+// rewriteAsGlobalFlagPlacementError returns a friendlier error when the
+// urfave/cli "flag provided but not defined: -X" error refers to a flag that
+// is actually defined at the global (app) level, and nil in all other cases.
+func rewriteAsGlobalFlagPlacementError(cCtx *cli.Context, err error) error {
 	const prefix = "flag provided but not defined: -"
 	msg := err.Error()
 	if !strings.HasPrefix(msg, prefix) {
-		return err, false
+		return nil
 	}
 	name := strings.TrimLeft(strings.TrimPrefix(msg, prefix), "-")
 	if cCtx == nil || cCtx.App == nil {
-		return err, false
+		return nil
 	}
 	var canonical string
 	for _, fl := range cCtx.App.Flags {
@@ -315,7 +318,7 @@ func rewriteAsGlobalFlagPlacementError(cCtx *cli.Context, err error) (error, boo
 		}
 	}
 	if canonical == "" {
-		return err, false
+		return nil
 	}
 	subcommand := "the subcommand"
 	example := "<subcommand>"
@@ -327,5 +330,5 @@ func rewriteAsGlobalFlagPlacementError(cCtx *cli.Context, err error) (error, boo
 		"--%s is a global flag and must be passed before %s "+
 			"(for example, `temporal-server --%s=<value> %s ...`)",
 		canonical, subcommand, canonical, example,
-	), true
+	)
 }

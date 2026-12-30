@@ -171,8 +171,9 @@ func TestStartGlobalFlagAfterSubcommandExample(t *testing.T) {
 }
 
 // TestRewriteAsGlobalFlagPlacementError exercises the unit-level helper for
-// the cases we care about: non-matching errors pass through, and an error
-// that names a flag not defined globally also passes through.
+// the cases we care about: a non-matching error and an error that names a
+// flag not defined globally are not rewritten, and one that names a global
+// flag is.
 func TestRewriteAsGlobalFlagPlacementError(t *testing.T) {
 	app := cli.NewApp()
 	app.Name = "temporal"
@@ -181,26 +182,20 @@ func TestRewriteAsGlobalFlagPlacementError(t *testing.T) {
 	}
 	cCtx := cli.NewContext(app, nil, nil)
 
-	t.Run("non-usage error passes through", func(t *testing.T) {
+	t.Run("non-usage error is not rewritten", func(t *testing.T) {
 		orig := errors.New("some other error")
-		got, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, orig)
-		require.False(t, rewritten)
-		require.Same(t, orig, got)
+		require.NoError(t, rewriteAsGlobalFlagPlacementError(cCtx, orig))
 	})
 
-	t.Run("usage error for unknown flag passes through", func(t *testing.T) {
+	t.Run("usage error for unknown flag is not rewritten", func(t *testing.T) {
 		orig := errors.New("flag provided but not defined: -bogus")
-		got, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, orig)
-		require.False(t, rewritten)
-		require.Same(t, orig, got)
+		require.NoError(t, rewriteAsGlobalFlagPlacementError(cCtx, orig))
 	})
 
 	t.Run("usage error for known global flag is rewritten", func(t *testing.T) {
 		orig := errors.New("flag provided but not defined: -c")
-		got, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, orig)
-		require.True(t, rewritten)
-		require.NotSame(t, orig, got)
-		require.Contains(t, got.Error(), "--config is a global flag")
+		got := rewriteAsGlobalFlagPlacementError(cCtx, orig)
+		require.ErrorContains(t, got, "--config is a global flag")
 	})
 }
 
