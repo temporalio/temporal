@@ -106,8 +106,6 @@ func Invoke(
 	return nil
 }
 
-// InvokeStandalone reschedules a standalone activity's attempt after its worker's lease expires, as if the attempt's
-// heartbeat timed out. There is no workflow to check: the activity validates the attempt against its own state.
 func InvokeStandalone(
 	ctx context.Context,
 	namespaceID namespace.ID,

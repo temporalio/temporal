@@ -452,9 +452,8 @@ func (a *Activity) HandleFailed(
 	return &historyservice.RespondActivityTaskFailedResponse{}, nil
 }
 
-// HandleWorkerLeaseExpired handles the attempt in the event's token as if its heartbeat timed out, because its worker
-// stopped heartbeating. Like the heartbeat timeout task, it retries the activity if its retry policy allows, and
-// otherwise times the activity out.
+// HandleWorkerLeaseExpired handles the attempt in the event's token as if its heartbeat timed out. Like the heartbeat
+// timeout task, it retries the activity if its retry policy allows, and otherwise times the activity out.
 func (a *Activity) HandleWorkerLeaseExpired(
 	ctx chasm.MutableContext,
 	event WorkerLeaseExpiredEvent,
