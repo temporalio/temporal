@@ -1,19 +1,21 @@
 package failpoint
 
 import (
+	"maps"
 	"math/rand/v2"
 	"slices"
 )
 
 // RuleSetApplier installs the rules that one configuration source gives it on a registry. A new
-// value replaces the rules that the applier installed before and leaves rules that someone else set.
+// value replaces the installed rules. An empty value removes only the applier's installation.
 // It is not safe for concurrent use: the caller serializes Apply and Release.
 type RuleSetApplier struct {
 	registry   *Registry
 	dimensions map[string]Dimension
 
-	// installed is the set on the registry that Release has to remove.
+	// installed is the last set the applier installed. remove releases that installation.
 	installed RuleSet
+	remove    func()
 	// generated is the seed picked for a value without one. It is picked once, so changing the rules
 	// does not change the draws of the rules that stay.
 	generated *uint64
@@ -22,14 +24,14 @@ type RuleSetApplier struct {
 // NewRuleSetApplier returns an applier of rules to registry. dimensions maps the names that the scope
 // of a rule may use to their dimensions.
 func NewRuleSetApplier(registry *Registry, dimensions map[string]Dimension) *RuleSetApplier {
-	return &RuleSetApplier{registry: registry, dimensions: dimensions}
+	return &RuleSetApplier{registry: registry, dimensions: maps.Clone(dimensions)}
 }
 
 // ApplyResult describes what an Apply did to the registry.
 type ApplyResult struct {
 	// Installed reports that rules different from the earlier ones are now on the registry.
 	Installed bool
-	// Removed reports that the earlier rules are gone and no others replaced them.
+	// Removed reports that an empty value relinquished the applier's previous installation.
 	Removed bool
 	// Seed is the seed of the rules, and SeedGenerated reports that the applier picked it.
 	Seed          uint64
@@ -56,8 +58,16 @@ func (a *RuleSetApplier) Apply(raw any) (ApplyResult, error) {
 	if len(set.Rules) == 0 && len(previous.Rules) == 0 {
 		return ApplyResult{}, nil
 	}
-	if err := a.install(set); err != nil {
-		return ApplyResult{}, err
+	if len(set.Rules) == 0 {
+		if err := a.Release(); err != nil {
+			return ApplyResult{}, err
+		}
+	} else {
+		remove, err := a.registry.InstallRules(set)
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		a.installed, a.remove = set, remove
 	}
 	return ApplyResult{
 		Installed: len(set.Rules) > 0 &&
@@ -71,18 +81,10 @@ func (a *RuleSetApplier) Apply(raw any) (ApplyResult, error) {
 
 // Release removes the rules that the applier installed and leaves rules that someone else set.
 func (a *RuleSetApplier) Release() error {
-	return a.install(RuleSet{})
-}
-
-func (a *RuleSetApplier) install(set RuleSet) error {
-	if len(set.Rules) == 0 {
-		if len(a.installed.Rules) > 0 {
-			a.registry.ClearRules(a.installed)
-		}
-	} else if err := a.registry.SetRules(set); err != nil {
-		return err
+	if a.remove != nil {
+		a.remove()
+		a.installed, a.remove = RuleSet{}, nil
 	}
-	a.installed = set
 	return nil
 }
 

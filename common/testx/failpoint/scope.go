@@ -25,8 +25,13 @@ func NewDimension(name string) Dimension {
 	return Dimension{name: name}
 }
 
+// Name returns the name of the dimension, which scopes and requests use to refer to it.
+func (d Dimension) Name() string {
+	return d.name
+}
+
 // Is returns the value that a call site reports for the dimension. The value can be of any
-// string-based type, such as a namespace ID, and is compared as a string.
+// string-based type, such as a tenant ID, and is compared as a string.
 func (d Dimension) Is[V ~string](value V) ScopeValue {
 	return ScopeValue{dimension: d, value: string(value)}
 }
@@ -84,6 +89,17 @@ func contextScope(ctx context.Context) Scope {
 func scopeWithContext(ctx context.Context, explicit Scope) Scope {
 	ambient := contextScope(ctx)
 	if len(ambient) == 0 {
+		if len(explicit) <= 1 {
+			return explicit
+		}
+		// The common case with distinct dimensions needs no copy.
+		for i, value := range explicit {
+			if slices.ContainsFunc(explicit[:i], func(prior ScopeValue) bool {
+				return prior.dimension == value.dimension
+			}) {
+				return mergeScope(nil, explicit)
+			}
+		}
 		return explicit
 	}
 	if len(explicit) == 0 {

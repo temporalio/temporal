@@ -18,21 +18,16 @@ var Analyzer = New()
 func New() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "failpointlint",
-		Doc:  "check failpoint declarations, registry nil guards, and the arguments of test-only failpoints",
+		Doc:  "check failpoint declarations, registry nil guards, test-only failpoint arguments, and wrapper registries",
 		URL:  "https://pkg.go.dev/go.temporal.io/testx/failpointlint",
 		Run:  run,
 	}
 }
 
 func run(pass *analysis.Pass) (any, error) {
-	path := pass.Pkg.Path()
-	if path == failpointPath || path == failpointPath+"_test" {
-		return nil, nil //nolint:nilnil // Analysis reports diagnostics and has no result value.
-	}
-	checkRegistryGuard := !strings.HasPrefix(path, failpointPath+"/")
 	for _, file := range pass.Files {
 		c := &checker{pass: pass}
-		c.walk(file, checkRegistryGuard)
+		c.walk(file)
 	}
 	return nil, nil //nolint:nilnil // Analysis reports diagnostics and has no result value.
 }
@@ -43,7 +38,10 @@ type checker struct {
 	comments ast.CommentMap
 }
 
-func (c *checker) walk(file *ast.File, checkRegistryGuard bool) {
+func (c *checker) walk(file *ast.File) {
+	path := c.pass.Pkg.Path()
+	core := path == failpointPath || path == failpointPath+"_test"
+	checkRegistryGuard := !strings.HasPrefix(path, failpointPath+"/")
 	testFile := strings.HasSuffix(c.pass.Fset.File(file.Pos()).Name(), "_test.go")
 	ast.Inspect(file, func(n ast.Node) bool {
 		if n == nil {
@@ -53,6 +51,10 @@ func (c *checker) walk(file *ast.File, checkRegistryGuard bool) {
 		c.stack = append(c.stack, n)
 		switch n := n.(type) {
 		case *ast.CallExpr:
+			c.checkWrapperFromCtx(n, file)
+			if core {
+				return true
+			}
 			c.checkDeclaration(n, file)
 			if testFile {
 				return true

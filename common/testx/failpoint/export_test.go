@@ -1,5 +1,7 @@
 package failpoint
 
+import "context"
+
 // Exports of internals for the black-box tests in package failpoint_test.
 
 // IsOn reports whether the switch is configured to trip.
@@ -29,10 +31,11 @@ func Draw(seed uint64, name string, n uint64) uint64 {
 
 // ClaimAfter evaluates the predicates of the configured action for arg, runs between, and reports
 // whether the execution could claim a fire without evaluating the predicates again.
-func ClaimAfter[T any](f *Failpoint[T], arg any, between func()) (done bool) {
+func ClaimAfter[T any](registry *Registry, f *Failpoint[T], arg any, between func()) (done bool) {
+	reg := registry.lookup(f.key, nil, nil)
 	options, revision := f.predicates()
 	matches := options.matches(arg)
 	between()
-	_, _, done = f.claim(revision, matches)
+	_, _, _, done, _ = f.claim(context.Background(), registry, reg, revision, matches)
 	return done
 }

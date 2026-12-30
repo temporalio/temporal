@@ -14,11 +14,14 @@ var UnaryCall = failpoint.NewWrapper("grpc.unary", "a unary gRPC handler")
 // Result is the argument supplied to callbacks on the after key.
 type Result = failpoint.Result[any]
 
+// UnaryServerInterceptor fires failpoints around a unary handler and passes the call scope to the
+// handler when the registry is configured. It returns nil for a nil registry or failpoint.FromCtx.
+// failpointlint reports FromCtx passed as the registry argument.
 func UnaryServerInterceptor(
 	registry *failpoint.Registry,
 	scope func(method string, request any) failpoint.Scope,
 ) grpc.UnaryServerInterceptor {
-	if registry == nil {
+	if registry == nil || registry == failpoint.FromCtx {
 		return nil
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {

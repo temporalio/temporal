@@ -121,7 +121,7 @@ var (
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
-	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
+	SkipSyncMatch = failpoint.NewSwitch("matching.skip_sync_match",
 		"Skips sync match optimization, always sends tasks through backlog")
 )
 
@@ -697,7 +697,7 @@ func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *i
 
 		// If failpoint is enabled, the task is persisted and dispatched from the backlog, as if no poller was waiting.
 		if registry := c.partitionMgr.engine.failpointRegistry; registry != nil &&
-			SkipSyncMatch.Trip(registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
+			SkipSyncMatch.Trip(ctx, registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
 			return syncMatchNoPoller, false, nil
 		}
 	}

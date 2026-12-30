@@ -39,20 +39,20 @@ func (s *eventSuite) TestRuleEvents() {
 		{Key: "test.switch", Scope: tenant.Matches("acme"), ActivationProbability: 1, FireProbability: 1, Faults: []failpoint.Fault{{}}},
 	}}))
 
-	s.False(testSwitch.Trip(registry))
+	s.False(testSwitch.Trip(s.Context(), registry))
 	s.Empty(rec.take(), "a key without a scope match emits no activation")
-	s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+	s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	rule := failpoint.Decision{KeyName: "test.switch", RulePattern: "test.switch"}
 	s.Equal([]failpoint.Event{
 		failpoint.Activation{Decision: rule, Active: true},
 		failpoint.Fire{Decision: rule, ExecutionNumber: 1, Action: failpoint.ActionReturn},
 	}, rec.take())
-	s.False(testSwitch.Trip(registry, tenant.Is("other")))
-	s.False(testSwitch.Trip(registry, tenant.Is("other")))
+	s.False(testSwitch.Trip(s.Context(), registry, tenant.Is("other")))
+	s.False(testSwitch.Trip(s.Context(), registry, tenant.Is("other")))
 	s.Equal([]failpoint.Event{failpoint.Activation{Decision: rule, Active: false}}, rec.take())
 
 	remove()
-	s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+	s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	s.Empty(rec.take(), "a removed handler gets no events")
 }
 
@@ -63,14 +63,14 @@ func (s *eventSuite) TestRegisteredFailpointEvents() {
 	registry.OnEvent(func(context.Context, failpoint.Event) {})
 	registry.Set(failpoint.New(testSwitch).On(failpoint.Once), failpoint.AnyScope)
 
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 	s.Equal([]failpoint.Event{failpoint.Fire{KeyName: "test.switch", Action: failpoint.ActionReturn}}, rec.take())
-	s.False(testSwitch.Trip(registry))
+	s.False(testSwitch.Trip(s.Context(), registry))
 	s.Empty(rec.take(), "a spent action emits no fire")
 }
 
 func (s *eventSuite) TestRegisteredCallbackEvents() {
-	registry, fp := registryWithFailpoint(testFault)
+	registry, fp := registryWithFailpoint(s.T(), testFault)
 	rec := &recorder{}
 	registry.OnEvent(rec.record)
 	fp.Call(func(context.Context) error { return errBoom })
@@ -83,7 +83,7 @@ func (s *eventSuite) TestRegisteredCallbackEvents() {
 }
 
 func (s *eventSuite) TestRegisteredPanicEvent() {
-	registry, fp := registryWithFailpoint(testFault)
+	registry, fp := registryWithFailpoint(s.T(), testFault)
 	rec := &recorder{}
 	registry.OnEvent(func(ctx context.Context, event failpoint.Event) {
 		rec.record(s.Context(), event)

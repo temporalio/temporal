@@ -38,7 +38,7 @@ func (m *DLQErrorRuleMatcher) Subscribe(dc *dynamicconfig.Collection, logger log
 		// A config update can arrive before Subscribe's initial value has been published.
 		<-initialized
 		m.update(rules, logger)
-		testhooks.Call(testHooks, testhooks.HistoryDLQErrorRulesPublished, testhooks.GlobalScope)
+		testhooks.CallLegacy(testHooks, testhooks.HistoryDLQErrorRulesPublished, testhooks.GlobalScope)
 	})
 	m.update(initial, logger)
 	close(initialized)

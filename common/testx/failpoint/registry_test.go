@@ -58,7 +58,7 @@ func (s *registrySuite) TestSetGetDelete() {
 		registry.Set(fp.On(), matcher)
 		remove()
 		s.Same(fp, registry.Get(testSwitch, matcher))
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	})
 
 	s.Run("keeps a replacement registered and enabled", func(s *registrySuite) {
@@ -69,7 +69,7 @@ func (s *registrySuite) TestSetGetDelete() {
 
 		remove()
 		s.Same(replacement, registry.Get(testSwitch, matcher))
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	})
 
 	s.Run("registering the same failpoint twice keeps the first cleanup valid", func(s *registrySuite) {
@@ -77,22 +77,20 @@ func (s *registrySuite) TestSetGetDelete() {
 		fp := failpoint.New(testSwitch).On()
 		remove := registry.Set(fp, matcher)
 		registry.Set(fp, matcher)
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 
 		remove()
 		s.Nil(registry.Get(testSwitch, matcher))
 	})
 
-	s.Run("removes only its matcher for a shared failpoint", func(s *registrySuite) {
+	s.Run("registering a handle twice panics", func(s *registrySuite) {
 		registry := failpoint.NewRegistry()
 		fp := failpoint.New(testSwitch)
-		removeScoped := registry.Set(fp, matcher)
-		removeUnscoped := registry.Set(fp, failpoint.AnyScope)
-
-		removeScoped()
-		s.Nil(registry.Get(testSwitch, matcher))
-		s.Same(fp, registry.Get(testSwitch, failpoint.AnyScope))
-		removeUnscoped()
+		registry.Set(fp, matcher)
+		s.PanicsWithValue("failpoint: a handle can only be registered for one matcher", func() {
+			registry.Set(fp, failpoint.AnyScope)
+		})
+		s.Same(fp, registry.Get(testSwitch, matcher))
 		s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
 	})
 
@@ -108,12 +106,13 @@ func (s *registrySuite) TestSetGetDelete() {
 		// A failpoint alone, or a rule set alone, is enough: each keeps it configured after the other is gone.
 		remove := registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
 		s.True(registry.Configured())
-		s.NoError(registry.SetRules(set))
+		removeRules, err := registry.InstallRules(set)
+		s.NoError(err)
 		remove()
 		s.True(registry.Configured())
 
 		// Only removing the last one, here the rule set that its owner clears, ends it.
-		s.True(registry.ClearRules(set))
+		removeRules()
 		s.False(registry.Configured())
 
 		// The same in the other order: an empty rule set removes the rules, and then the failpoint is the last one.
@@ -123,6 +122,64 @@ func (s *registrySuite) TestSetGetDelete() {
 		s.True(registry.Configured())
 		remove()
 		s.False(registry.Configured())
+	})
+}
+
+func (s *registrySuite) TestCompareAndSet() {
+	matcher := tenant.Matches("acme")
+	s.Run("fills an empty slot and replaces a matching handle", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		original := failpoint.New(testSwitch).On()
+		_, ok := registry.CompareAndSet(original, matcher, nil)
+		s.True(ok)
+
+		replacement := failpoint.New(testSwitch).On()
+		remove, ok := registry.CompareAndSet(replacement, matcher, original)
+		s.True(ok)
+		s.Same(replacement, registry.Get(testSwitch, matcher))
+		s.False(original.IsOn())
+
+		remove()
+		s.Nil(registry.Get(testSwitch, matcher))
+		s.False(replacement.IsOn())
+	})
+
+	for _, tc := range []struct {
+		name     string
+		expected failpoint.Handle
+	}{
+		{name: "rejects a mismatching handle", expected: failpoint.New(testSwitch)},
+		{name: "rejects a nil expectation for an occupied slot"},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			original := failpoint.New(testSwitch).On()
+			removeOriginal := registry.Set(original, matcher)
+
+			remove, ok := registry.CompareAndSet(failpoint.New(testSwitch).On(), matcher, tc.expected)
+			s.False(ok)
+			s.Nil(remove)
+			s.Same(original, registry.Get(testSwitch, matcher))
+			s.True(original.IsOn())
+			removeOriginal()
+			s.Nil(registry.Get(testSwitch, matcher))
+		})
+	}
+
+	s.Run("rejects a nonnil expectation for an empty slot", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testSwitch)
+		remove, ok := registry.CompareAndSet(fp, matcher, fp)
+		s.False(ok)
+		s.Nil(remove)
+		s.Nil(registry.Get(testSwitch, matcher))
+	})
+
+	s.Run("panics on FromCtx", func(s *registrySuite) {
+		fp := failpoint.New(testSwitch)
+		s.PanicsWithValue("failpoint: cannot register a failpoint on FromCtx", func() {
+			failpoint.FromCtx.CompareAndSet(fp, matcher, nil)
+		})
 	})
 }
 
@@ -150,11 +207,37 @@ func (s *registrySuite) TestLookupSpecificity() {
 			registry.Set(first, tc.matchers[0])
 			registry.Set(second, tc.matchers[1])
 
-			s.True(testSwitch.Trip(registry, tenant.Is("acme"), region.Is("eu")))
+			s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("eu")))
 			fires := [2]int64{first.TotalFires(), second.TotalFires()}
 			s.Equal(tc.wantFires, fires)
 		})
 	}
+}
+
+func (s *registrySuite) TestLookupRetriesAfterReplacement() {
+	registry := failpoint.NewRegistry()
+	checking, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	old := failpoint.New(testFault)
+	old.Return(errBang, failpoint.When(func(string) bool {
+		close(checking)
+		<-resume
+		return true
+	}))
+	registry.Set(old, failpoint.AnyScope)
+
+	ctx := s.Context()
+	result := make(chan error, 1)
+	go func() { result <- testFault.FailWith(ctx, registry, "request") }()
+	s.Rcv(checking)
+	replacement := failpoint.New(testFault)
+	replacement.Return(errBoom)
+	registry.Set(replacement, failpoint.AnyScope)
+	old.Return(errBang, failpoint.Once)
+	release()
+	s.ErrorIs(s.Rcv(result), errBoom)
+	s.Zero(old.TotalFires())
 }
 
 func (s *registrySuite) TestConfiguredDuringHandoff() {
@@ -179,10 +262,11 @@ func (s *registrySuite) TestConfiguredDuringHandoff() {
 	}()
 	s.Rcv(started)
 	for range 1000 {
-		s.NoError(registry.SetRules(set))
+		removeRules, err := registry.InstallRules(set)
+		s.NoError(err)
 		remove()
 		remove = registry.Set(fp, failpoint.AnyScope)
-		s.True(registry.ClearRules(set))
+		removeRules()
 	}
 	cancel()
 	s.True(s.Rcv(result), "the registry always had rules, a registration, or both")
@@ -241,7 +325,7 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 
 	s.Run("another execution spends the action during the predicate", func(s *registrySuite) {
 		s.Synctest(func(s *registrySuite) {
-			registry, general := registryWithFailpoint(testFault)
+			registry, general := registryWithFailpoint(s.T(), testFault)
 			general.Return(errBang)
 			scoped := failpoint.New(testFault)
 			registry.Set(scoped, tenant.Matches("acme"))
@@ -268,7 +352,7 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 	})
 
 	s.Run("a When rejection", func(s *registrySuite) {
-		registry, general := registryWithFailpoint(testFault)
+		registry, general := registryWithFailpoint(s.T(), testFault)
 		general.Return(errBang)
 		scoped := failpoint.New(testFault)
 		registry.Set(scoped, tenant.Matches("acme"))
@@ -299,7 +383,7 @@ func (s *registrySuite) TestSwitchAndFaultWithSameName() {
 	s.Same(switchFP, registry.Get(switchKey, failpoint.AnyScope))
 	s.Same(faultFP, registry.Get(testFault, failpoint.AnyScope))
 	// Trip uses the switch. Fail uses the fault key.
-	s.True(switchKey.Trip(registry))
+	s.True(switchKey.Trip(s.Context(), registry))
 	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
 }
 
@@ -345,7 +429,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 		})
 		wg.Go(func() {
 			for range iterations {
-				_ = testSwitch.Trip(registry, tenant.Is("acme"))
+				_ = testSwitch.Trip(s.Context(), registry, tenant.Is("acme"))
 			}
 		})
 	}
