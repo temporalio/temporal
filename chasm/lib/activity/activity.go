@@ -483,7 +483,7 @@ func (a *Activity) HandleWorkerLeaseExpired(
 		timeoutType:    enumspb.TIMEOUT_TYPE_HEARTBEAT,
 		retryState:     retryState,
 		metricsHandler: metricsHandler,
-		failureMessage: common.FailureReasonActivityWorkerLeaseExpired,
+		failureMessage: workerLeaseExpiredMessage,
 	})
 }
 

@@ -106,7 +106,7 @@ func timeoutFailure(timeoutType enumspb.TimeoutType, message string) gomock.Matc
 }
 
 func leaseExpiredTimeout() gomock.Matcher {
-	return timeoutFailure(enumspb.TIMEOUT_TYPE_HEARTBEAT, common.FailureReasonActivityWorkerLeaseExpired)
+	return timeoutFailure(enumspb.TIMEOUT_TYPE_HEARTBEAT, leaseExpiredMessage)
 }
 
 func TestInvokeReschedulesRunningAttemptsInOneUpdate(t *testing.T) {
@@ -136,13 +136,13 @@ func TestInvokeTimesOutActivityWithNoRetriesLeft(t *testing.T) {
 			name:        "maximum attempts reached",
 			retryState:  enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED,
 			timeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT,
-			message:     common.FailureReasonActivityWorkerLeaseExpired,
+			message:     leaseExpiredMessage,
 		},
 		{
 			name:        "heartbeat timeouts are non-retryable",
 			retryState:  enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
 			timeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT,
-			message:     common.FailureReasonActivityWorkerLeaseExpired,
+			message:     leaseExpiredMessage,
 		},
 		{
 			name:        "no time left before schedule-to-close",

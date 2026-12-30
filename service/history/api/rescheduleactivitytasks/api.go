@@ -242,9 +242,12 @@ func latestClock(tokens []*tokenspb.Task) *clockspb.VectorClock {
 	return latest
 }
 
+// leaseExpiredMessage is the message of the failure recorded for an attempt whose worker stopped heartbeating.
+const leaseExpiredMessage = "activity attempt timed out: worker stopped sending worker heartbeats"
+
 // leaseExpiredFailure is the heartbeat timeout failure recorded for an attempt whose worker stopped heartbeating. The
 // timeout type is what error handling and retry policies use. The message says what happened, since the activity may
 // not have a heartbeat timeout of its own.
 func leaseExpiredFailure() *failurepb.Failure {
-	return failure.NewTimeoutFailure(common.FailureReasonActivityWorkerLeaseExpired, enumspb.TIMEOUT_TYPE_HEARTBEAT)
+	return failure.NewTimeoutFailure(leaseExpiredMessage, enumspb.TIMEOUT_TYPE_HEARTBEAT)
 }
