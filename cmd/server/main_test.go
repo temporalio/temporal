@@ -92,14 +92,14 @@ history.persistenceMaxQPS:
 	})
 }
 
-// TestStartGlobalFlagAfterSubcommandHelpful asserts that when a user passes
-// a global flag (such as `-c`, `--config`, `-e`, `--env`, `-r`, `--root`,
-// `--zone`, `--config-file`) AFTER the `start` subcommand, the resulting
-// error message points them at the correct placement instead of the bare
-// "flag provided but not defined" string from urfave/cli.
+// TestGlobalFlagAfterSubcommandHelpful asserts that when a user passes a
+// global flag (such as `-c`, `--config`, `-e`, `--env`, `-r`, `--root`,
+// `--zone`, `--config-file`) AFTER a subcommand, the resulting error message
+// points them at the correct placement before that subcommand instead of the
+// bare "flag provided but not defined" string from urfave/cli.
 //
 // See https://github.com/temporalio/temporal/issues/6226.
-func TestStartGlobalFlagAfterSubcommandHelpful(t *testing.T) {
+func TestGlobalFlagAfterSubcommandHelpful(t *testing.T) {
 	cases := []struct {
 		name string
 		args []string
@@ -113,6 +113,8 @@ func TestStartGlobalFlagAfterSubcommandHelpful(t *testing.T) {
 		{name: "zone alias", args: []string{"temporal", "start", "--az", "us-east-1a"}},
 		{name: "long zone", args: []string{"temporal", "start", "--zone", "us-east-1a"}},
 		{name: "config-file", args: []string{"temporal", "start", "--config-file", "/etc/temporal/cfg.yaml"}},
+		{name: "validate-dynamic-config long env", args: []string{"temporal", "validate-dynamic-config", "--env", "docker", "dynamicconfig.yaml"}},
+		{name: "render-config short config", args: []string{"temporal", "render-config", "-c", "/etc/temporal"}},
 	}
 
 	for _, tc := range cases {
@@ -126,8 +128,9 @@ func TestStartGlobalFlagAfterSubcommandHelpful(t *testing.T) {
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "is a global flag",
 				"expected a helpful message naming the global flag, got %q", err.Error())
-			require.Contains(t, err.Error(), "before `start`",
-				"expected guidance about placement before the start subcommand, got %q", err.Error())
+			subcommand := tc.args[1]
+			require.Contains(t, err.Error(), "before `"+subcommand+"`",
+				"expected guidance about placement before the %s subcommand, got %q", subcommand, err.Error())
 		})
 	}
 }
