@@ -11,6 +11,8 @@ import (
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/failure"
@@ -102,6 +104,25 @@ func Invoke(
 		recordMetrics(shard, namespaceEntry.Name(), workflowTypeName, hasTimeSkippingClockOffset, versioningBehavior, attempt)
 	}
 	return nil
+}
+
+// InvokeStandalone reschedules a standalone activity's attempt after its worker's lease expires, as if the attempt's
+// heartbeat timed out. There is no workflow to check: the activity validates the attempt against its own state.
+func InvokeStandalone(
+	ctx context.Context,
+	namespaceID namespace.ID,
+	token *tokenspb.Task,
+) error {
+	_, _, err := chasm.UpdateComponent(
+		ctx,
+		token.GetComponentRef(),
+		(*activity.Activity).HandleWorkerLeaseExpired,
+		activity.WorkerLeaseExpiredEvent{
+			NamespaceID: namespaceID.String(),
+			Token:       token,
+		},
+	)
+	return err
 }
 
 // rescheduleAttempt ends token's attempt as if its heartbeat timed out, like processSingleActivityTimeoutTask does:

@@ -75,6 +75,8 @@ type (
 		metricsHandler metrics.Handler
 		timeoutType    enumspb.TimeoutType
 		retryState     enumspb.RetryState
+		// failureMessage replaces the default heartbeat timeout message when set.
+		failureMessage string
 	}
 
 	pauseEvent struct {
@@ -661,6 +663,9 @@ func (a *Activity) applyTimedOut(ctx chasm.MutableContext, event timeoutEvent) e
 			err = a.recordFailedAttempt(ctx, 0, activitypb.ACTIVITY_RETRY_INTERVAL_SOURCE_UNSPECIFIED, failure, ctx.Now(a), true)
 		case enumspb.TIMEOUT_TYPE_HEARTBEAT:
 			failure := createHeartbeatTimeoutFailure()
+			if event.failureMessage != "" {
+				failure.Message = event.failureMessage
+			}
 			failure.GetTimeoutFailureInfo().LastHeartbeatDetails = a.lastHeartbeatDetails(ctx)
 			failure.Cause = priorAttemptFailure
 			err = a.recordFailedAttempt(ctx, 0, activitypb.ACTIVITY_RETRY_INTERVAL_SOURCE_UNSPECIFIED, failure, ctx.Now(a), true)
