@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
 type cleanupState struct {
@@ -87,12 +88,14 @@ func (rs *readinessShard) cleanup(budget int, params gcParameters) int {
 }
 
 type gcParameters struct {
+	limiterNow           int64
 	now                  time.Time
 	concurrencyRetention time.Duration
 }
 
 func (r *Readiness) gcParameters() gcParameters {
 	return gcParameters{
+		limiterNow:           simplelimiter.Now(r.timeSource),
 		now:                  r.timeSource.Now(),
 		concurrencyRetention: r.config.concurrencyRetention(),
 	}
