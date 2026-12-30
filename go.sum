@@ -495,8 +495,8 @@ go.opentelemetry.io/proto/slim/otlp/profiles/v1development v0.3.0 h1:CQvJSldHRUN
 go.opentelemetry.io/proto/slim/otlp/profiles/v1development v0.3.0/go.mod h1:xSQ+mEfJe/GjK1LXEyVOoSI1N9JV9ZI923X5kup43W4=
 go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f h1:lWUjoYf9Ugr+sfdnDfTH7Ld0898IjtS07sElcppqHpY=
 go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=
-go.temporal.io/auto-scaled-workers v0.0.0-20261217231127-ca0cf96b332f h1:2Bmn7nbso/IbgMSt0ZWBvm+F9c4LsURaUL7TWz+yGeQ=
-go.temporal.io/auto-scaled-workers v0.0.0-20261217231127-ca0cf96b332f/go.mod h1:0Dg7vYPXzB4wN3mZkBUtM/GWvCBW9xY7i0Rc6vvObMU=
+go.temporal.io/auto-scaled-workers v0.0.0-20261230085055-fbe3c096a633 h1:9erIDkr1il4PipBXf1PVfRFw8jcPZxmM6VDsrFKwdyc=
+go.temporal.io/auto-scaled-workers v0.0.0-20261230085055-fbe3c096a633/go.mod h1:y7IhLoUPfMn0T0kpLE2rVozHrlijQWqWx3MVvkiJNV4=
 go.temporal.io/sdk v1.53.0 h1:Jhlp86xuTHurPGLRH9GPMerezqobdng56lCGl2Yc4ac=
 go.temporal.io/sdk v1.53.0/go.mod h1:H0KRRzQ/L5EZwtVOIsOyqq16Gm/1meYGJhzwBCZ+lkk=
 go.uber.org/atomic v1.5.0/go.mod h1:sABNBOSYdrvTF6hTgEIbc7YasKWGhgEQZyfxyTvoXHQ=
