@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
@@ -27,6 +28,7 @@ func TestWorkflowTaskTestSuite(t *testing.T) {
 
 func (s *WorkflowTaskTestSuite) TestWorkflowTaskHeartbeatingWithEmptyResult() {
 	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskHeartbeatTimeout, time.Minute)
 	id := uuid.NewString()
 	wt := "functional-workflow-workflow-task-heartbeating-local-activities"
 	tl := id
@@ -44,44 +46,33 @@ func (s *WorkflowTaskTestSuite) TestWorkflowTaskHeartbeatingWithEmptyResult() {
 		WorkflowType:        workflowType,
 		TaskQueue:           taskQueue,
 		Input:               nil,
-		WorkflowRunTimeout:  durationpb.New(20 * time.Second),
-		WorkflowTaskTimeout: durationpb.New(3 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(5 * time.Second),
 		Identity:            identity,
 	}
 
-	resp0, err0 := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
-	s.NoError(err0)
+	startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
+	s.NoError(err)
 
 	we := &commonpb.WorkflowExecution{
 		WorkflowId: id,
-		RunId:      resp0.RunId,
+		RunId:      startResp.GetRunId(),
 	}
 
-	s.EqualHistoryEvents(`
-  1 WorkflowExecutionStarted
-  2 WorkflowTaskScheduled`, env.RequireHistory(s, we))
+	pollTask := func() []byte {
+		resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: taskQueue,
+			Identity:  identity,
+		})
+		s.NoError(err)
+		s.NotEmpty(resp.GetTaskToken())
+		return resp.GetTaskToken()
+	}
 
-	// start workflow task
-	resp1, err1 := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
-		Namespace: env.Namespace().String(),
-		TaskQueue: taskQueue,
-		Identity:  identity,
-	})
-	s.NoError(err1)
-
-	s.Equal(int32(1), resp1.GetAttempt())
-	s.EqualHistoryEvents(`
-  1 WorkflowExecutionStarted
-  2 WorkflowTaskScheduled
-  3 WorkflowTaskStarted`, env.RequireHistory(s, we))
-
-	taskToken := resp1.GetTaskToken()
-	hbTimeout := 0
-	for range 12 {
-		resp2, err2 := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+	heartbeat := func(taskToken []byte) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+		return env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 			Namespace: env.Namespace().String(),
 			TaskToken: taskToken,
-			Commands:  []*commandpb.Command{},
 			StickyAttributes: &taskqueuepb.StickyExecutionAttributes{
 				WorkerTaskQueue:        stickyTaskQueue,
 				ScheduleToStartTimeout: durationpb.New(5 * time.Second),
@@ -89,27 +80,27 @@ func (s *WorkflowTaskTestSuite) TestWorkflowTaskHeartbeatingWithEmptyResult() {
 			ReturnNewWorkflowTask:      true,
 			ForceCreateNewWorkflowTask: true,
 		})
-		if _, isNotFound := err2.(*serviceerror.NotFound); isNotFound {
-			hbTimeout++
-			s.IsType(&workflowservice.RespondWorkflowTaskCompletedResponse{}, resp2)
-
-			resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
-				Namespace: env.Namespace().String(),
-				TaskQueue: taskQueue,
-				Identity:  identity,
-			})
-			s.NoError(err)
-			taskToken = resp.GetTaskToken()
-		} else {
-			s.NoError(err2)
-			taskToken = resp2.WorkflowTask.GetTaskToken()
-		}
-		time.Sleep(time.Second) //nolint:forbidigo
 	}
 
-	s.Equal(2, hbTimeout)
+	resp, err := heartbeat(pollTask())
+	s.NoError(err)
+	taskToken := resp.GetWorkflowTask().GetTaskToken()
+	s.NotEmpty(taskToken)
 
-	resp5, err5 := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+	restoreHeartbeatTimeout := env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskHeartbeatTimeout, time.Duration(0))
+	_, err = heartbeat(taskToken)
+	var heartbeatTimeout *serviceerror.NotFound
+	s.ErrorAs(err, &heartbeatTimeout)
+	s.EqualError(err, "workflow task heartbeat timeout")
+	restoreHeartbeatTimeout()
+
+	// The timeout response leaves an inline task that must time out before polling can pick up its replacement.
+	resp, err = heartbeat(pollTask())
+	s.NoError(err)
+	taskToken = resp.GetWorkflowTask().GetTaskToken()
+	s.NotEmpty(taskToken)
+
+	completionResp, err := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: env.Namespace().String(),
 		TaskToken: taskToken,
 		Commands: []*commandpb.Command{
@@ -127,57 +118,27 @@ func (s *WorkflowTaskTestSuite) TestWorkflowTaskHeartbeatingWithEmptyResult() {
 		ReturnNewWorkflowTask:      true,
 		ForceCreateNewWorkflowTask: false,
 	})
-	s.NoError(err5)
-	s.Nil(resp5.WorkflowTask)
+	s.NoError(err)
+	s.Nil(completionResp.GetWorkflowTask())
 
 	s.EqualHistoryEvents(`
- 1 WorkflowExecutionStarted
+  1 WorkflowExecutionStarted
   2 WorkflowTaskScheduled
   3 WorkflowTaskStarted
   4 WorkflowTaskCompleted
   5 WorkflowTaskScheduled
   6 WorkflowTaskStarted
-  7 WorkflowTaskCompleted
+  7 WorkflowTaskTimedOut
   8 WorkflowTaskScheduled
   9 WorkflowTaskStarted
- 10 WorkflowTaskCompleted
+ 10 WorkflowTaskTimedOut
  11 WorkflowTaskScheduled
  12 WorkflowTaskStarted
  13 WorkflowTaskCompleted
  14 WorkflowTaskScheduled
  15 WorkflowTaskStarted
  16 WorkflowTaskCompleted
- 17 WorkflowTaskScheduled
- 18 WorkflowTaskStarted
- 19 WorkflowTaskTimedOut
- 20 WorkflowTaskScheduled
- 21 WorkflowTaskStarted
- 22 WorkflowTaskTimedOut
- 23 WorkflowTaskScheduled
- 24 WorkflowTaskStarted
- 25 WorkflowTaskCompleted
- 26 WorkflowTaskScheduled
- 27 WorkflowTaskStarted
- 28 WorkflowTaskCompleted
- 29 WorkflowTaskScheduled
- 30 WorkflowTaskStarted
- 31 WorkflowTaskCompleted
- 32 WorkflowTaskScheduled
- 33 WorkflowTaskStarted
- 34 WorkflowTaskCompleted
- 35 WorkflowTaskScheduled
- 36 WorkflowTaskStarted
- 37 WorkflowTaskTimedOut
- 38 WorkflowTaskScheduled
- 39 WorkflowTaskStarted
- 40 WorkflowTaskTimedOut
- 41 WorkflowTaskScheduled
- 42 WorkflowTaskStarted
- 43 WorkflowTaskCompleted
- 44 WorkflowTaskScheduled
- 45 WorkflowTaskStarted
- 46 WorkflowTaskCompleted
- 47 WorkflowExecutionCompleted`, env.RequireHistory(s, we))
+ 17 WorkflowExecutionCompleted`, env.RequireHistory(s, we))
 }
 
 func (s *WorkflowTaskTestSuite) TestWorkflowTaskHeartbeatingWithLocalActivitiesResult() {
