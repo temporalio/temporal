@@ -3,6 +3,7 @@ package tests
 // SAA <-> WFA parity tests
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -17,7 +18,9 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	sdkactivity "go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
+	sdkworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common"
@@ -27,6 +30,7 @@ import (
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testcontext"
@@ -61,6 +65,32 @@ func newActivityParityEnv(t *testing.T, opts ...testcore.TestOption) *testcore.T
 	cluster.OverrideDynamicConfig(t, activity.EnableEagerStart, nsValues(true))
 	cluster.OverrideDynamicConfig(t, activity.EnableStandaloneActivityOperatorCommands, nsValues(true))
 	return env
+}
+
+func (s *activityParityTestSuite) TestWorkflowActivityWorkerDeadlineWithOnlyScheduleToClose() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{
+		DisableStartToClose: true,
+		ScheduleToClose:     time.Minute,
+		MaxAttempts:         1,
+		HandoffOptions:      &activitypb.HandoffOptions{},
+	}
+	a := newWFADriver(t, env, cfg).start(t, cfg)
+	require.Zero(t, a.handoffInfo(t).startToCloseTimeout)
+
+	worker := sdkworker.New(env.SdkClient(), a.taskQueue, sdkworker.Options{DisableWorkflowWorker: true})
+	activityContextErr := make(chan error, 1)
+	worker.RegisterActivityWithOptions(func(ctx context.Context, _ string) error {
+		err := ctx.Err()
+		activityContextErr <- err
+		return err
+	}, sdkactivity.RegisterOptions{Name: env.Tv().ActivityType().GetName()})
+	require.NoError(t, worker.Start())
+	t.Cleanup(worker.Stop)
+
+	require.NoError(t, await.Rcv(t, activityContextErr))
+	require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}, a.terminalOutcome(t))
 }
 
 func (s *activityParityTestSuite) TestEagerActivityStartParity() {

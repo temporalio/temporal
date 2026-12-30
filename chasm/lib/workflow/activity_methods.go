@@ -247,6 +247,12 @@ func (w *Workflow) PopulateStartedResponse(
 	responseAttributes.Input = attributes.GetInput()
 	responseAttributes.Header = attributes.GetHeader()
 
+	// The Go SDK treats zero Start-to-Close as an immediate deadline.
+	// Use Schedule-to-Close as a fallback in the worker response.
+	if scheduleToClose := responseAttributes.GetScheduleToCloseTimeout(); responseAttributes.GetStartToCloseTimeout().AsDuration() <= 0 && scheduleToClose.AsDuration() > 0 {
+		responseAttributes.StartToCloseTimeout = scheduleToClose
+	}
+
 	info, err := w.WorkflowActivityInfo(parentData.GetScheduledEventId())
 	if err != nil {
 		return err

@@ -18,6 +18,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/chasmtest"
 	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
@@ -34,6 +35,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestDescribeHistoryHost(t *testing.T) {
@@ -140,6 +142,93 @@ func TestIsActivityTaskValidStandaloneActivity(t *testing.T) {
 
 	require.NoError(t, err)
 	require.True(t, response.GetIsValid())
+}
+
+// activityOwner is a closable parent of an embedded activity.
+type activityOwner struct {
+	chasm.UnimplementedComponent
+	activity.ActivityStore
+
+	State    *wrapperspb.BoolValue // whether the owner is closed
+	Activity chasm.Field[*activity.Activity]
+}
+
+func (o *activityOwner) LifecycleState(chasm.Context) chasm.LifecycleState {
+	if o.State.GetValue() {
+		return chasm.LifecycleStateCompleted
+	}
+	return chasm.LifecycleStateRunning
+}
+
+func (*activityOwner) ContextMetadata(chasm.Context) map[string]string { return nil }
+
+func (*activityOwner) Terminate(chasm.MutableContext, chasm.TerminateComponentRequest) (chasm.TerminateComponentResponse, error) {
+	return chasm.TerminateComponentResponse{}, nil
+}
+
+func (*activityOwner) CanDispatch(chasm.Context) bool { return true }
+
+type activityOwnerLibrary struct {
+	chasm.UnimplementedLibrary
+}
+
+func (activityOwnerLibrary) Name() string { return "activityownertest" }
+
+func (activityOwnerLibrary) Components() []*chasm.RegistrableComponent {
+	return []*chasm.RegistrableComponent{chasm.NewRegistrableComponent[*activityOwner]("owner")}
+}
+
+func TestIsActivityTaskValidEmbeddedActivity(t *testing.T) {
+	t.Parallel()
+
+	const stamp = int32(42)
+
+	registry := chasm.NewRegistry(log.NewTestLogger())
+	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+	require.NoError(t, registry.Register(activity.NewNilLibrary()))
+	require.NoError(t, registry.Register(activityOwnerLibrary{}))
+	engineCtx := chasm.NewEngineContext(t.Context(), chasmtest.NewEngine(t, registry))
+
+	key := chasm.ExecutionKey{NamespaceID: "test-namespace-id", BusinessID: "test-workflow-id"}
+	started, err := chasm.StartExecution(engineCtx, key, func(ctx chasm.MutableContext, _ any) (*activityOwner, error) {
+		return &activityOwner{
+			State: wrapperspb.Bool(false),
+			Activity: chasm.NewComponentField(ctx, &activity.Activity{
+				ActivityState: &activitypb.ActivityState{Status: activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED},
+				LastAttempt:   chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Stamp: stamp}),
+			}),
+		}, nil
+	}, nil)
+	require.NoError(t, err)
+	key.RunID = started.ExecutionKey.RunID
+	ownerRef := chasm.NewComponentRef[*activityOwner](key)
+
+	activityRef, err := chasm.ReadComponent(engineCtx, ownerRef, func(o *activityOwner, ctx chasm.Context, _ any) ([]byte, error) {
+		return ctx.Ref(o.Activity.Get(ctx))
+	}, nil)
+	require.NoError(t, err)
+
+	handler := &Handler{controller: shard.NewMockController(gomock.NewController(t))}
+	request := &historyservice.IsActivityTaskValidRequest{
+		NamespaceId:  key.NamespaceID,
+		Execution:    &commonpb.WorkflowExecution{WorkflowId: key.BusinessID, RunId: key.RunID},
+		Stamp:        stamp,
+		ComponentRef: activityRef,
+	}
+
+	response, err := handler.IsActivityTaskValid(engineCtx, request)
+	require.NoError(t, err)
+	require.True(t, response.GetIsValid())
+
+	_, _, err = chasm.UpdateComponent(engineCtx, ownerRef, func(o *activityOwner, _ chasm.MutableContext, _ any) (chasm.NoValue, error) {
+		o.State = wrapperspb.Bool(true)
+		return nil, nil
+	}, nil)
+	require.NoError(t, err)
+
+	// Matching drops the task when History returns NotFound.
+	_, err = handler.IsActivityTaskValid(engineCtx, request)
+	require.ErrorAs(t, err, new(*serviceerror.NotFound))
 }
 
 // fakeNexusCompletionHandler is a CHASM component that records whether its completion

@@ -256,6 +256,8 @@ func (h *Handler) IsActivityTaskValid(ctx context.Context, request *historyservi
 		return nil, h.convertError(errNamespaceNotSet)
 	}
 	if componentRefBytes := request.GetComponentRef(); len(componentRefBytes) > 0 {
+		// Progress intent rejects tasks of activities whose workflow has closed.
+		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
 		isValid, err := chasm.ReadComponent(
 			ctx,
 			componentRefBytes,
