@@ -178,6 +178,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 		return nil
 	case *adminservice.ListQueuesResponse:
 		return nil
+	case *adminservice.ListWorkerControllerInstancesRequest:
+		return nil
+	case *adminservice.ListWorkerControllerInstancesResponse:
+		return nil
 	case *adminservice.MergeDLQMessagesRequest:
 		return nil
 	case *adminservice.MergeDLQMessagesResponse:
@@ -189,6 +193,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 	case *adminservice.MigrateScheduleRequest:
 		return nil
 	case *adminservice.MigrateScheduleResponse:
+		return nil
+	case *adminservice.MigrateWorkerControllerInstanceRequest:
+		return nil
+	case *adminservice.MigrateWorkerControllerInstanceResponse:
 		return nil
 	case *adminservice.PurgeDLQMessagesRequest:
 		return nil

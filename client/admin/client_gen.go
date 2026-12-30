@@ -379,6 +379,16 @@ func (c *clientImpl) ListQueues(
 	return c.client.ListQueues(ctx, request, opts...)
 }
 
+func (c *clientImpl) ListWorkerControllerInstances(
+	ctx context.Context,
+	request *adminservice.ListWorkerControllerInstancesRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ListWorkerControllerInstancesResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.ListWorkerControllerInstances(ctx, request, opts...)
+}
+
 func (c *clientImpl) MergeDLQMessages(
 	ctx context.Context,
 	request *adminservice.MergeDLQMessagesRequest,
@@ -407,6 +417,16 @@ func (c *clientImpl) MigrateSchedule(
 	ctx, cancel := c.createContext(ctx)
 	defer cancel()
 	return c.client.MigrateSchedule(ctx, request, opts...)
+}
+
+func (c *clientImpl) MigrateWorkerControllerInstance(
+	ctx context.Context,
+	request *adminservice.MigrateWorkerControllerInstanceRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.MigrateWorkerControllerInstanceResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.MigrateWorkerControllerInstance(ctx, request, opts...)
 }
 
 func (c *clientImpl) PurgeDLQMessages(

@@ -63,6 +63,8 @@ var opaqueBytes = []protoreflect.FullName{
 	// hit, and the query can ORDER BY a custom search attribute.
 	"temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token",
 	"temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token",
+	"temporal.server.api.adminservice.v1.ListWorkerControllerInstancesRequest.next_page_token",
+	"temporal.server.api.adminservice.v1.ListWorkerControllerInstancesResponse.next_page_token",
 	// Set by the persistence implementation, never read by the server, so its contents are
 	// unknown.
 	"temporal.server.api.persistence.v1.WorkflowExecutionInfo.persistence_metadata",

@@ -1,0 +1,179 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.workercontroller.proto.v1;
+
+import "google/protobuf/timestamp.proto";
+import "temporal/api/common/v1/message.proto";
+import "temporal/api/enums/v1/task_queue.proto";
+import "temporal/api/failure/v1/message.proto";
+
+option go_package = "go.temporal.io/server/chasm/lib/workercontroller/gen/workercontrollerpb;workercontrollerpb";
+
+// Root component state.
+message WorkerControllerInstanceState {
+  string deployment_name = 1;
+  string build_id = 2;
+  WciStatus status = 3;
+  map<string, ScalingGroupSpec> scaling_group_specs = 4;
+  google.protobuf.Timestamp create_time = 5;
+  // Same semantics as the workflow's ConflictToken.
+  bytes conflict_token = 6;
+  string last_modifier_identity = 7;
+  ValidationStatus validation_status = 8;
+  // MetricsPollTimerTask deadline.
+  google.protobuf.Timestamp next_poll_time = 9;
+  google.protobuf.Timestamp next_validation_time = 10;
+  // Two-phase handover: the token of the pending or freezing migration.
+  string migration_token = 11;
+  // PENDING_ACTIVATION only: abort unless activated by then (ActivationDeadlineTask).
+  google.protobuf.Timestamp activation_deadline = 12;
+  // Token that activated this instance; never overwritten, so a retried activation stays accepted.
+  string activated_migration_token = 13;
+  // Last spec change: create, update, delete, or migration activation.
+  google.protobuf.Timestamp last_update_time = 14;
+  reserved 15;
+  reserved "in_flight_poll_time";
+  // Highest numbered task-add applied from the activating workflow's queue.
+  int64 applied_task_add_seq = 16;
+  // Task-adds received while MIGRATING_TO_WORKFLOW, for the workflow, one entry per task queue after the sent
+  // prefix; replayed here on abort.
+  repeated TaskAddEvent migration_task_adds = 17;
+  // Leading migration_task_adds already sent to the workflow, which marks them applied, so they never change.
+  int32 migration_task_adds_sent = 21;
+  reserved 18;
+  reserved "host_region";
+  // The periodic validation in progress, if any.
+  ValidationRound validation_round = 19;
+  // Consecutive failed metrics fetches; the next poll backs off by it.
+  int32 poll_failures = 20;
+}
+
+// A periodic validation: one outbound task per group, so each gets its own deadline and its provider's breaker.
+// The last group to report records the WCI's validation status.
+message ValidationRound {
+  google.protobuf.Timestamp validation_time = 1;
+  // Groups whose result hasn't arrived.
+  repeated string pending_group_ids = 2;
+  // The provider failure of the lowest group ID; recorded when every group has reported.
+  string failure_group_id = 3;
+  string failure = 4;
+  // wcimetrics error type of that failure.
+  string failure_error_type = 5;
+  // A group couldn't be validated because of our infrastructure: with no failure, the round keeps the last status.
+  bool incomplete = 6;
+}
+
+// Per-group runtime state; the spec lives on the root.
+message ScalingGroupState {
+  // ScalingAlgorithmStatus, JSON-encoded as in the workflow.
+  temporal.api.common.v1.Payload algorithm_status = 1;
+  ScalingGroupStatus status = 2;
+  int32 desired_size = 3;
+  // -1 = unknown.
+  int32 applied_size = 4;
+  int32 attempt = 5;
+  temporal.api.failure.v1.Failure last_failure = 6;
+  google.protobuf.Timestamp next_attempt_time = 7;
+  int32 pending_invokes = 8;
+  // request_id of the running InvokeTask; 0 = none.
+  int64 inflight_invoke_id = 9;
+  int32 inflight_invoke_attempt = 10;
+  // Key in the root's scaling_group_specs and ScalingGroups map.
+  string id = 11;
+  reserved 12;
+  reserved "observations";
+  // Triggers of the invoke in flight and of the oldest one queued behind it, for scaling latency.
+  ScalingOrigin invoke_origin = 13;
+  ScalingOrigin pending_invoke_origin = 14;
+  // Triggers of the resize in flight and of the oldest decision made while it runs.
+  ScalingOrigin resize_origin = 15;
+  ScalingOrigin pending_resize_origin = 16;
+  // Consecutive retryable resize failures since the last successful call; attempt is only the task's token.
+  int32 resize_failures = 17;
+  // When the current resize and invoke steps (task or backoff) were scheduled; a poll re-drives one a lost task left
+  // overdue.
+  google.protobuf.Timestamp resize_scheduled_time = 18;
+  google.protobuf.Timestamp invoke_scheduled_time = 19;
+  // When the group's pending deferred decision was scheduled; later deferrals wait for it, so a burst costs one.
+  google.protobuf.Timestamp deferred_decision_time = 20;
+}
+
+// What triggered a scaling action: a metrics poll or a task-add.
+message ScalingOrigin {
+  google.protobuf.Timestamp time = 1;
+  // wcimetrics path tag: pull_stats or task_add.
+  string path = 2;
+}
+
+message ScalingGroupSpec {
+  repeated temporal.api.enums.v1.TaskQueueType task_types = 1;
+  ComputeProviderSpec compute = 2;
+  // Unset = no algorithm.
+  ScalingAlgorithmSpec scaling = 3;
+  // CHASM rejects specs that set this until it supports regions; carried so it is never dropped.
+  repeated string region_ids = 4;
+}
+
+message ComputeProviderSpec {
+  string provider_type = 1;
+  temporal.api.common.v1.Payload config = 2;
+  string nexus_endpoint = 3;
+}
+
+message ScalingAlgorithmSpec {
+  string scaling_algorithm = 1;
+  temporal.api.common.v1.Payload config = 2;
+}
+
+message ScalingGroupSpecUpdate {
+  ScalingGroupSpec spec = 1;
+  repeated string update_mask = 2;
+}
+
+message ValidationStatus {
+  google.protobuf.Timestamp last_validation_time = 1;
+  // UNSPECIFIED maps to the workflow's empty result.
+  ValidationResult result = 2;
+  string err_message = 3;
+}
+
+message WorkerControllerInstanceMemo {
+  string deployment_name = 1;
+  string build_id = 2;
+  google.protobuf.Timestamp create_time = 3;
+  google.protobuf.Timestamp last_update_time = 4;
+}
+
+// A batched task-add from matching's hook.
+message TaskAddEvent {
+  string task_queue_name = 1;
+  temporal.api.enums.v1.TaskQueueType task_queue_type = 2;
+  bool is_sync_match = 3;
+  int32 sync_match_signals_since_last = 4;
+  int32 no_sync_match_signals_since_last = 5;
+}
+
+enum WciStatus {
+  WCI_STATUS_UNSPECIFIED = 0;
+  WCI_STATUS_RUNNING = 1;
+  WCI_STATUS_MIGRATING_TO_WORKFLOW = 2;
+  WCI_STATUS_MIGRATED = 3;
+  WCI_STATUS_DELETED = 4;
+  // Created by a workflow → CHASM migration; inert and invisible until activated.
+  WCI_STATUS_PENDING_ACTIVATION = 5;
+  // A pending migration target that was aborted or expired.
+  WCI_STATUS_MIGRATION_ABORTED = 6;
+}
+
+enum ScalingGroupStatus {
+  SCALING_GROUP_STATUS_UNSPECIFIED = 0;
+  SCALING_GROUP_STATUS_IDLE = 1;
+  SCALING_GROUP_STATUS_SCALING = 2;
+  SCALING_GROUP_STATUS_BACKING_OFF = 3;
+}
+
+enum ValidationResult {
+  VALIDATION_RESULT_UNSPECIFIED = 0;
+  VALIDATION_RESULT_SUCCESS = 1;
+  VALIDATION_RESULT_FAILED = 2;
+}

@@ -136,12 +136,16 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.ListHistoryTasksResponse]():                             {},
 	reflect.TypeFor[*adminservice.ListQueuesRequest]():                                    {},
 	reflect.TypeFor[*adminservice.ListQueuesResponse]():                                   {},
+	reflect.TypeFor[*adminservice.ListWorkerControllerInstancesRequest]():                 {},
+	reflect.TypeFor[*adminservice.ListWorkerControllerInstancesResponse]():                {},
 	reflect.TypeFor[*adminservice.MergeDLQMessagesRequest]():                              {},
 	reflect.TypeFor[*adminservice.MergeDLQMessagesResponse]():                             {},
 	reflect.TypeFor[*adminservice.MergeDLQTasksRequest]():                                 {},
 	reflect.TypeFor[*adminservice.MergeDLQTasksResponse]():                                {},
 	reflect.TypeFor[*adminservice.MigrateScheduleRequest]():                               {},
 	reflect.TypeFor[*adminservice.MigrateScheduleResponse]():                              {},
+	reflect.TypeFor[*adminservice.MigrateWorkerControllerInstanceRequest]():               {},
+	reflect.TypeFor[*adminservice.MigrateWorkerControllerInstanceResponse]():              {},
 	reflect.TypeFor[*adminservice.PurgeDLQMessagesRequest]():                              {},
 	reflect.TypeFor[*adminservice.PurgeDLQMessagesResponse]():                             {},
 	reflect.TypeFor[*adminservice.PurgeDLQTasksRequest]():                                 {},
@@ -532,6 +536,28 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				return err
 			}
 			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token"), o.GetNextPageToken()); err != nil {
+				return err
+			}
+		case *adminservice.ListWorkerControllerInstancesRequest:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListWorkerControllerInstancesRequest.next_page_token"), o.GetNextPageToken()); err != nil {
+				return err
+			}
+		case *adminservice.ListWorkerControllerInstancesResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListWorkerControllerInstancesResponse.next_page_token"), o.GetNextPageToken()); err != nil {
 				return err
 			}
 		case *adminservice.ReapplyEventsRequest:
@@ -1799,6 +1825,8 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.MergeDLQTasksResponse,
 			*adminservice.MigrateScheduleRequest,
 			*adminservice.MigrateScheduleResponse,
+			*adminservice.MigrateWorkerControllerInstanceRequest,
+			*adminservice.MigrateWorkerControllerInstanceResponse,
 			*adminservice.PurgeDLQMessagesRequest,
 			*adminservice.PurgeDLQMessagesResponse,
 			*adminservice.PurgeDLQTasksRequest,

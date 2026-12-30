@@ -16,6 +16,8 @@
 /chasm/lib/workflow/nexus_* @temporalio/act @temporalio/nexus @temporalio/oss-foundations
 /chasm/nexus_* @temporalio/oss-foundations @temporalio/act @temporalio/nexus
 
+/chasm/lib/workercontroller/ @temporalio/compute
+
 # Service Clients
 
 /client/matching/ @temporalio/oss-matching
@@ -51,12 +53,15 @@
 
 /proto/internal/temporal/server/api/replication/ @temporalio/cgs
 
+/proto/internal/temporal/server/api/workercontrollerservice/ @temporalio/compute
+
 # DB Schema
 /schema/**/visibility/ @temporalio/oss-foundations
 
 # Frontend Service
 
 /service/frontend/nexus_* @temporalio/nexus
+/service/frontend/admin_handler_wci_* @temporalio/compute
 
 # History Service
 
@@ -72,6 +77,8 @@
 
 /service/history/ndc/ @temporalio/cgs
 /service/history/replication/ @temporalio/cgs
+
+/service/history/wcicompute/ @temporalio/compute
 
 # Matching Service
 
@@ -98,7 +105,15 @@
 
 /service/worker/parentclosepolicy/ @temporalio/oss-foundations @temporalio/act
 
+/service/worker/wci_* @temporalio/compute
+
 /tools/ @temporalio/server
+/tools/tdbg/worker_controller_* @temporalio/compute
+
+# Worker controller instance (WCI) tests
+
+/tests/wci_* @temporalio/compute
+/tests/xdc/wci_* @temporalio/compute
 
 # Generated code
 *.pb.go        @temporalio/server @temporalio/cgs @temporalio/nexus
