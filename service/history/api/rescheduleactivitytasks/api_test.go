@@ -11,6 +11,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/cluster/clustertest"
@@ -18,6 +19,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -96,10 +98,15 @@ func newToken(scheduledEventID int64, attempt int32) *tokenspb.Task {
 	}
 }
 
-func retryableLeaseExpiredFailure() gomock.Matcher {
+// timeoutFailure matches a timeout failure of timeoutType with message.
+func timeoutFailure(timeoutType enumspb.TimeoutType, message string) gomock.Matcher {
 	return gomock.Cond(func(f *failurepb.Failure) bool {
-		return f.GetMessage() == "Activity worker lease expired" && !f.GetServerFailureInfo().GetNonRetryable()
+		return f.GetTimeoutFailureInfo().GetTimeoutType() == timeoutType && f.GetMessage() == message
 	})
+}
+
+func leaseExpiredTimeout() gomock.Matcher {
+	return timeoutFailure(enumspb.TIMEOUT_TYPE_HEARTBEAT, common.FailureReasonActivityWorkerLeaseExpired)
 }
 
 func TestInvokeReschedulesRunningAttemptsInOneUpdate(t *testing.T) {
@@ -109,8 +116,7 @@ func TestInvokeReschedulesRunningAttemptsInOneUpdate(t *testing.T) {
 	// This attempt already ended: the activity has moved on to attempt 2.
 	env.expectActivity(9, 2)
 	for _, ai := range []*persistencespb.ActivityInfo{first, second} {
-		env.mutableState.EXPECT().RecordLastActivityCompleteTime(ai)
-		env.mutableState.EXPECT().RetryActivity(ai, retryableLeaseExpiredFailure()).Return(enumspb.RETRY_STATE_IN_PROGRESS, nil)
+		env.mutableState.EXPECT().RetryActivity(ai, leaseExpiredTimeout()).Return(enumspb.RETRY_STATE_IN_PROGRESS, nil)
 	}
 	env.workflowContext.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), env.shard).Return(nil).Times(1)
 
@@ -118,21 +124,56 @@ func TestInvokeReschedulesRunningAttemptsInOneUpdate(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestInvokeFailsActivityWithNoRetriesLeft(t *testing.T) {
-	env := newTestEnv(t, true)
-	ai := env.expectActivity(5, 3)
-	env.mutableState.EXPECT().RecordLastActivityCompleteTime(ai)
-	env.mutableState.EXPECT().RetryActivity(ai, gomock.Any()).Return(enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, nil)
-	env.mutableState.EXPECT().AddActivityTaskFailedEvent(
-		int64(5), int64(6), retryableLeaseExpiredFailure(), enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, consts.IdentityHistoryService, nil,
-	).Return(nil, nil)
-	env.mutableState.EXPECT().HasPendingWorkflowTask().Return(false)
-	env.mutableState.EXPECT().IsWorkflowExecutionStatusPaused().Return(false)
-	env.mutableState.EXPECT().AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL).Return(nil, nil)
-	env.workflowContext.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), env.shard).Return(nil)
+func TestInvokeTimesOutActivityWithNoRetriesLeft(t *testing.T) {
+	heartbeatDetails := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("progress")}}}
+	for _, tc := range []struct {
+		name        string
+		retryState  enumspb.RetryState
+		timeoutType enumspb.TimeoutType
+		message     string
+	}{
+		{
+			name:        "maximum attempts reached",
+			retryState:  enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED,
+			timeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT,
+			message:     common.FailureReasonActivityWorkerLeaseExpired,
+		},
+		{
+			name:        "heartbeat timeouts are non-retryable",
+			retryState:  enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
+			timeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT,
+			message:     common.FailureReasonActivityWorkerLeaseExpired,
+		},
+		{
+			name:        "no time left before schedule-to-close",
+			retryState:  enumspb.RETRY_STATE_TIMEOUT,
+			timeoutType: enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE,
+			message:     common.FailureReasonActivityRetryScheduleToCloseTimeout,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, true)
+			ai := env.expectActivity(5, 3)
+			ai.LastHeartbeatDetails = heartbeatDetails
+			env.mutableState.EXPECT().RetryActivity(ai, leaseExpiredTimeout()).Return(tc.retryState, nil)
+			env.mutableState.EXPECT().AddActivityTaskTimedOutEvent(
+				int64(5),
+				int64(6),
+				gomock.Cond(func(f *failurepb.Failure) bool {
+					return timeoutFailure(tc.timeoutType, tc.message).Matches(f) &&
+						f.GetTimeoutFailureInfo().GetLastHeartbeatDetails() == heartbeatDetails
+				}),
+				tc.retryState,
+			).Return(nil, nil)
+			env.mutableState.EXPECT().HasPendingWorkflowTask().Return(false)
+			env.mutableState.EXPECT().IsWorkflowExecutionStatusPaused().Return(false)
+			env.mutableState.EXPECT().AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL).Return(nil, nil)
+			env.workflowContext.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), env.shard).Return(nil)
 
-	err := Invoke(t.Context(), tests.NamespaceID, []*tokenspb.Task{newToken(5, 3)}, env.shard, env.checker)
-	require.NoError(t, err)
+			err := Invoke(t.Context(), tests.NamespaceID, []*tokenspb.Task{newToken(5, 3)}, env.shard, env.checker)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestInvokeSkipsUpdateWhenNoAttemptIsRunning(t *testing.T) {
@@ -153,7 +194,6 @@ func TestInvokeWorkflowCompleted(t *testing.T) {
 func TestInvokeStaleState(t *testing.T) {
 	env := newTestEnv(t, true)
 	env.expectActivity(5, 1)
-	env.mutableState.EXPECT().RecordLastActivityCompleteTime(gomock.Any())
 	env.mutableState.EXPECT().RetryActivity(gomock.Any(), gomock.Any()).Return(enumspb.RETRY_STATE_IN_PROGRESS, nil)
 	// The activity is beyond the cached state's last event, so the cache is stale and nothing is written.
 	env.mutableState.EXPECT().GetActivityInfo(int64(200)).Return(nil, false)
@@ -169,6 +209,12 @@ func TestInvokeRejectsTokensFromTwoWorkflows(t *testing.T) {
 
 	err := Invoke(t.Context(), tests.NamespaceID, []*tokenspb.Task{newToken(5, 1), other}, env.shard, env.checker)
 	require.ErrorContains(t, err, "must belong to one workflow execution")
+}
+
+func TestLeaseExpiredFailureFollowsHeartbeatTimeoutRetrySettings(t *testing.T) {
+	require.True(t, retrypolicy.IsRetryableFailure(leaseExpiredFailure(), nil))
+	nonRetryable := []string{retrypolicy.TimeoutFailureTypePrefix + enumspb.TIMEOUT_TYPE_HEARTBEAT.String()}
+	require.False(t, retrypolicy.IsRetryableFailure(leaseExpiredFailure(), nonRetryable))
 }
 
 func TestLatestClock(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apiactivitypb "go.temporal.io/api/activity/v1" //nolint:importas
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
@@ -20,6 +21,7 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	commonlinks "go.temporal.io/server/common/links"
@@ -915,6 +917,49 @@ func TestHandleFailedRetryRecordsLastWorker(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "retry-worker-identity", activity.LastAttempt.Get(ctx).GetLastWorkerIdentity())
 	protorequire.ProtoEqual(t, principal, activity.LastAttempt.Get(ctx).GetLastWorkerPrincipal())
+}
+
+func TestHandleWorkerLeaseExpired(t *testing.T) {
+	t.Run("retries the activity as after a heartbeat timeout", func(t *testing.T) {
+		ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
+		activity.LastAttempt.Get(ctx).LastWorkerIdentity = "stopped-worker"
+
+		_, err := activity.HandleWorkerLeaseExpired(ctx, WorkerLeaseExpiredEvent{NamespaceID: token.GetNamespaceId(), Token: token})
+		require.NoError(t, err)
+		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, activity.GetStatus())
+		lastFailure := activity.LastAttempt.Get(ctx).GetLastFailureDetails().GetFailure()
+		require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, lastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+		require.Equal(t, common.FailureReasonActivityWorkerLeaseExpired, lastFailure.GetMessage())
+		// History doesn't replace the worker that ran the attempt.
+		require.Equal(t, "stopped-worker", activity.LastAttempt.Get(ctx).GetLastWorkerIdentity())
+	})
+
+	t.Run("times out the activity with no retries left", func(t *testing.T) {
+		ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
+		activity.RetryPolicy = &commonpb.RetryPolicy{
+			InitialInterval:    durationpb.New(time.Second),
+			BackoffCoefficient: 1,
+			MaximumAttempts:    1,
+		}
+
+		_, err := activity.HandleWorkerLeaseExpired(ctx, WorkerLeaseExpiredEvent{NamespaceID: token.GetNamespaceId(), Token: token})
+		require.NoError(t, err)
+		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, activity.GetStatus())
+		require.Equal(t, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, activity.outcome(ctx).GetRetryState())
+		terminalFailure := activity.outcome(ctx).GetFailure()
+		require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, terminalFailure.GetTimeoutFailureInfo().GetTimeoutType())
+		require.Equal(t, common.FailureReasonActivityWorkerLeaseExpired, terminalFailure.GetMessage())
+	})
+
+	t.Run("skips a token for another attempt", func(t *testing.T) {
+		ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
+		token.Attempt = 2
+
+		_, err := activity.HandleWorkerLeaseExpired(ctx, WorkerLeaseExpiredEvent{NamespaceID: token.GetNamespaceId(), Token: token})
+		var notFound *serviceerror.NotFound
+		require.ErrorAs(t, err, &notFound)
+		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED, activity.GetStatus())
+	})
 }
 
 func TestWorkerResponsesRecordLastWorker(t *testing.T) {

@@ -7,12 +7,13 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
-	"go.temporal.io/api/workflowservice/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
-	"go.temporal.io/server/api/historyservice/v1"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/failure"
 	"go.temporal.io/server/common/metrics"
@@ -29,15 +30,14 @@ import (
 type rescheduledAttempt struct {
 	token              *tokenspb.Task
 	taskQueue          string
-	startedTime        time.Time
 	firstScheduledTime time.Time
+	deploymentVersion  *deploymentspb.WorkerDeploymentVersion
 	closed             bool
 }
 
-// Invoke reschedules attempts of one workflow's activities after their worker's lease expires. Like
-// respondactivitytaskfailed.Invoke, it reschedules each attempt with a retryable failure, but it updates the
-// workflow once for the whole batch. Attempts that already ended are skipped. Every token must belong to
-// the same workflow execution.
+// Invoke reschedules the running attempts among tokens after their worker's lease expires. Each attempt ends as if
+// its heartbeat timed out: the activity retries if its retry policy allows, and otherwise times out. Attempts that
+// already ended are skipped. Every token must belong to the same workflow execution, which is updated once.
 func Invoke(
 	ctx context.Context,
 	namespaceID namespace.ID,
@@ -106,34 +106,28 @@ func Invoke(
 	return nil
 }
 
-// InvokeStandalone reschedules a standalone activity's attempt after its worker's lease expires. There is no workflow
-// to check: the activity validates the attempt against its own state.
+// InvokeStandalone reschedules a standalone activity's attempt after its worker's lease expires, as if the attempt's
+// heartbeat timed out. There is no workflow to check: the activity validates the attempt against its own state.
 func InvokeStandalone(
 	ctx context.Context,
 	namespaceID namespace.ID,
 	token *tokenspb.Task,
-	taskToken []byte,
 ) error {
 	_, _, err := chasm.UpdateComponent(
 		ctx,
 		token.GetComponentRef(),
-		(*activity.Activity).HandleFailed,
-		activity.RespondFailedEvent{
-			Request: &historyservice.RespondActivityTaskFailedRequest{
-				NamespaceId: namespaceID.String(),
-				FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{
-					TaskToken: taskToken,
-					Failure:   leaseExpiredFailure(),
-					Identity:  consts.IdentityHistoryService,
-				},
-			},
-			Token: token,
+		(*activity.Activity).HandleWorkerLeaseExpired,
+		activity.WorkerLeaseExpiredEvent{
+			NamespaceID: namespaceID.String(),
+			Token:       token,
 		},
 	)
 	return err
 }
 
-// rescheduleAttempt reschedules token's attempt if it is still running. It returns false if the attempt already ended.
+// rescheduleAttempt ends token's attempt as if its heartbeat timed out, like processSingleActivityTimeoutTask does:
+// the activity retries if its retry policy allows, and otherwise times out. It returns false if the attempt already
+// ended.
 func rescheduleAttempt(
 	shard historyi.ShardContext,
 	mutableState historyi.MutableState,
@@ -154,31 +148,47 @@ func rescheduleAttempt(
 
 	attempt := rescheduledAttempt{
 		token:              token,
-		taskQueue:          ai.TaskQueue,
-		startedTime:        timestamp.TimeValue(ai.GetStartedTime()),
-		firstScheduledTime: timestamp.TimeValue(ai.FirstScheduledTime),
+		taskQueue:          ai.GetTaskQueue(),
+		firstScheduledTime: timestamp.TimeValue(ai.GetFirstScheduledTime()),
+		deploymentVersion:  lastDeploymentVersion(ai),
 	}
-	failure := leaseExpiredFailure()
-	mutableState.RecordLastActivityCompleteTime(ai)
-	retryState, err := mutableState.RetryActivity(ai, failure)
+
+	timeoutFailure := leaseExpiredFailure()
+	retryState, err := mutableState.RetryActivity(ai, timeoutFailure)
 	if err != nil {
 		return rescheduledAttempt{}, false, err
 	}
-	if retryState != enumspb.RETRY_STATE_IN_PROGRESS {
-		// No retries are left, so the activity fails.
-		if _, err := mutableState.AddActivityTaskFailedEvent(
-			scheduledEventID,
-			ai.StartedEventId,
-			failure,
-			retryState,
-			consts.IdentityHistoryService,
-			nil,
-		); err != nil {
-			return rescheduledAttempt{}, false, err
-		}
-		attempt.closed = true
+	if retryState == enumspb.RETRY_STATE_IN_PROGRESS {
+		return attempt, true, nil
 	}
+
+	// No retries are left, so the activity times out.
+	if retryState == enumspb.RETRY_STATE_TIMEOUT {
+		// No time is left before the schedule-to-close deadline for another attempt.
+		timeoutFailure = failure.NewTimeoutFailure(
+			common.FailureReasonActivityRetryScheduleToCloseTimeout,
+			enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE,
+		)
+	}
+	timeoutFailure.GetTimeoutFailureInfo().LastHeartbeatDetails = ai.GetLastHeartbeatDetails()
+	_, err = mutableState.AddActivityTaskTimedOutEvent(scheduledEventID, ai.GetStartedEventId(), timeoutFailure, retryState)
+	if err != nil {
+		return rescheduledAttempt{}, false, err
+	}
+	attempt.closed = true
 	return attempt, true, nil
+}
+
+// lastDeploymentVersion returns the deployment version of the worker that ran the attempt, for the metrics.
+func lastDeploymentVersion(ai *persistencespb.ActivityInfo) *deploymentspb.WorkerDeploymentVersion {
+	version := ai.GetLastDeploymentVersion()
+	if version == nil {
+		return nil
+	}
+	return &deploymentspb.WorkerDeploymentVersion{
+		DeploymentName: version.GetDeploymentName(),
+		BuildId:        version.GetBuildId(),
+	}
 }
 
 func recordMetrics(
@@ -194,13 +204,14 @@ func recordMetrics(
 		namespaceName,
 		attempt.taskQueue,
 		workflow.ActivityCompletionMetrics{
-			AttemptStartedTime:         attempt.startedTime,
 			FirstScheduledTime:         attempt.firstScheduledTime,
 			HasTimeSkippingClockOffset: hasTimeSkippingClockOffset,
-			Status:                     workflow.ActivityStatusFailed,
+			Status:                     workflow.ActivityStatusTimeout,
 			Closed:                     attempt.closed,
+			TimerType:                  enumspb.TIMEOUT_TYPE_HEARTBEAT,
 			VersioningInfo: workflow.VersioningMetricContext{
-				Behavior: versioningBehavior,
+				Behavior:          versioningBehavior,
+				DeploymentVersion: attempt.deploymentVersion,
 			},
 		},
 		metrics.OperationTag(metrics.HistoryRescheduleActivityTasksScope),
@@ -231,6 +242,9 @@ func latestClock(tokens []*tokenspb.Task) *clockspb.VectorClock {
 	return latest
 }
 
+// leaseExpiredFailure is the heartbeat timeout failure recorded for an attempt whose worker stopped heartbeating. The
+// timeout type is what error handling and retry policies use. The message says what happened, since the activity may
+// not have a heartbeat timeout of its own.
 func leaseExpiredFailure() *failurepb.Failure {
-	return failure.NewServerFailure("Activity worker lease expired", false)
+	return failure.NewTimeoutFailure(common.FailureReasonActivityWorkerLeaseExpired, enumspb.TIMEOUT_TYPE_HEARTBEAT)
 }

@@ -446,3 +446,11 @@ func createHeartbeatTimeoutFailure() *failurepb.Failure {
 		},
 	}
 }
+
+// createWorkerLeaseExpiredFailure returns a heartbeat timeout failure whose message says that the worker stopped
+// heartbeating, since the activity may not have a heartbeat timeout of its own.
+func createWorkerLeaseExpiredFailure() *failurepb.Failure {
+	failure := createHeartbeatTimeoutFailure()
+	failure.Message = common.FailureReasonActivityWorkerLeaseExpired
+	return failure
+}

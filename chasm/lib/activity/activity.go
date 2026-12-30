@@ -94,6 +94,12 @@ type RespondFailedEvent struct {
 	Token   *tokenspb.Task
 }
 
+// WorkerLeaseExpiredEvent identifies an attempt whose worker stopped heartbeating.
+type WorkerLeaseExpiredEvent struct {
+	NamespaceID string
+	Token       *tokenspb.Task
+}
+
 // RespondCancelledEvent wraps the RespondActivityTaskCanceledRequest with context-specific data.
 type RespondCancelledEvent struct {
 	Request *historyservice.RespondActivityTaskCanceledRequest
@@ -444,6 +450,41 @@ func (a *Activity) HandleFailed(
 	a.recordLastWorker(ctx, failedRequest.GetIdentity())
 
 	return &historyservice.RespondActivityTaskFailedResponse{}, nil
+}
+
+// HandleWorkerLeaseExpired times out the attempt in the event's token as if its heartbeat timed out, because its worker
+// stopped heartbeating. Like the heartbeat timeout task, it retries the activity if its retry policy allows, and
+// otherwise times the activity out.
+func (a *Activity) HandleWorkerLeaseExpired(
+	ctx chasm.MutableContext,
+	event WorkerLeaseExpiredEvent,
+) (chasm.NoValue, error) {
+	if err := a.validateActivityTaskToken(ctx, event.Token, event.NamespaceID, false); err != nil {
+		return nil, err
+	}
+
+	retryState, err := a.tryReschedule(
+		ctx,
+		a.timeoutRetryable(enumspb.TIMEOUT_TYPE_HEARTBEAT),
+		0,
+		createWorkerLeaseExpiredFailure(),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	metricsHandler := a.completionMetricsHandler(ctx, metrics.HistoryRescheduleActivityTasksScope)
+	if retryState == enumspb.RETRY_STATE_IN_PROGRESS {
+		a.emitOnAttemptTimedOutMetrics(metricsHandler, enumspb.TIMEOUT_TYPE_HEARTBEAT)
+		return nil, nil
+	}
+
+	return nil, TransitionTimedOut.Apply(a, ctx, timeoutEvent{
+		timeoutType:    enumspb.TIMEOUT_TYPE_HEARTBEAT,
+		retryState:     retryState,
+		metricsHandler: metricsHandler,
+		failureMessage: common.FailureReasonActivityWorkerLeaseExpired,
+	})
 }
 
 // HandleCanceled updates the activity on activity canceled.
