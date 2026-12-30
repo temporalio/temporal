@@ -928,7 +928,7 @@ func TestHandleWorkerLeaseExpired(t *testing.T) {
 		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, activity.GetStatus())
 		lastFailure := activity.LastAttempt.Get(ctx).GetLastFailureDetails().GetFailure()
 		require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, lastFailure.GetTimeoutFailureInfo().GetTimeoutType())
-		require.Equal(t, workerLeaseExpiredMessage, lastFailure.GetMessage())
+		require.Equal(t, createHeartbeatTimeoutFailure().GetMessage(), lastFailure.GetMessage())
 		// History doesn't replace the worker that ran the attempt.
 		require.Equal(t, "stopped-worker", activity.LastAttempt.Get(ctx).GetLastWorkerIdentity())
 	})
@@ -947,7 +947,7 @@ func TestHandleWorkerLeaseExpired(t *testing.T) {
 		require.Equal(t, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, activity.outcome(ctx).GetRetryState())
 		terminalFailure := activity.outcome(ctx).GetFailure()
 		require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, terminalFailure.GetTimeoutFailureInfo().GetTimeoutType())
-		require.Equal(t, workerLeaseExpiredMessage, terminalFailure.GetMessage())
+		require.Equal(t, createHeartbeatTimeoutFailure().GetMessage(), terminalFailure.GetMessage())
 	})
 
 	t.Run("skips a token for another attempt", func(t *testing.T) {

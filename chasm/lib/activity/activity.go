@@ -452,7 +452,7 @@ func (a *Activity) HandleFailed(
 	return &historyservice.RespondActivityTaskFailedResponse{}, nil
 }
 
-// HandleWorkerLeaseExpired times out the attempt in the event's token as if its heartbeat timed out, because its worker
+// HandleWorkerLeaseExpired handles the attempt in the event's token as if its heartbeat timed out, because its worker
 // stopped heartbeating. Like the heartbeat timeout task, it retries the activity if its retry policy allows, and
 // otherwise times the activity out.
 func (a *Activity) HandleWorkerLeaseExpired(
@@ -467,7 +467,7 @@ func (a *Activity) HandleWorkerLeaseExpired(
 		ctx,
 		a.timeoutRetryable(enumspb.TIMEOUT_TYPE_HEARTBEAT),
 		0,
-		createWorkerLeaseExpiredFailure(),
+		createHeartbeatTimeoutFailure(),
 	)
 	if err != nil {
 		return nil, err
@@ -483,7 +483,6 @@ func (a *Activity) HandleWorkerLeaseExpired(
 		timeoutType:    enumspb.TIMEOUT_TYPE_HEARTBEAT,
 		retryState:     retryState,
 		metricsHandler: metricsHandler,
-		failureMessage: workerLeaseExpiredMessage,
 	})
 }
 
