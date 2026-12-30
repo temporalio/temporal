@@ -127,7 +127,9 @@ func (w *priTaskWriter) assignTaskIDs(reqs []*writeTaskRequest) error {
 func (w *priTaskWriter) appendTasks(reqs []*writeTaskRequest) error {
 	resp, err := w.db.CreateTasks(w.backlogMgr.tqCtx, reqs)
 	if err != nil {
-		w.backlogMgr.signalIfFatal(err)
+		if !w.backlogMgr.signalIfFatal(err) {
+			w.backlogMgr.rereadAfterWriteError(resp)
+		}
 		// Context canceled is expected if the task queue unloads during a write.
 		if !common.IsContextCanceledErr(err) {
 			w.logger.Error("Persistent store operation failure",

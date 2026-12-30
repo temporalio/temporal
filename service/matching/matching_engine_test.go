@@ -6135,6 +6135,9 @@ func (m *testTaskManager) CreateTasks(
 		tlm.info = common.CloneProto(request.TaskQueueInfo.Data)
 		resp.UpdatedMetadata = true
 	}
+	if m.fault("CreateTasks", "TimeoutAfterWrite") {
+		return nil, &persistence.TimeoutError{Msg: "Fake TimeoutError"}
+	}
 	return resp, nil
 }
 
@@ -8618,6 +8621,66 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.NoError(t, addTask(ctx, tv, taskType))
 			require.Equal(t, 2, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
 			require.Same(t, pm, loaded(ctx, tv, taskType))
+		})
+	}
+}
+
+// TestDrainSessionWorkerQueueAfterFailedWrite tests that a dead session worker's queue still drains and unloads after a
+// task write returned an error, whether or not the task was written.
+func (s *matchingEngineSuite) TestDrainSessionWorkerQueueAfterFailedWrite() {
+	var unbinds atomic.Int32
+	s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *historyservice.UnbindSessionRequest, ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+			unbinds.Add(1)
+			return &historyservice.UnbindSessionResponse{}, nil
+		}).AnyTimes()
+	for _, tc := range []struct {
+		name    string
+		fault   string
+		unbinds int32 // tasks that the drain finds
+	}{
+		{name: "rejected", fault: "PersistenceLimit"},
+		{name: "outcome unknown and not written", fault: "Unavailable"},
+		{name: "outcome unknown and written", fault: "TimeoutAfterWrite", unbinds: 1},
+	} {
+		s.Run(tc.name, func() {
+			synctest.Test(s.T(), func(t *testing.T) {
+				ctx := t.Context()
+				tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+				s.logger.Expect(testlogger.Error, "Persistent store operation failure")
+				taskManager := newTestTaskManager(s.logger)
+				taskManager.addFault("CreateTasks", tc.fault, 1.0)
+				engine := s.newMatchingEngine(s.newConfig(), taskManager, s.fairTaskManager)
+				engine.Start()
+				defer engine.Stop()
+				unbinds.Store(0)
+				partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY).
+					StickyPartition(tv.StickyTaskQueue().GetName())
+				_, _, err := engine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+				require.NoError(t, err)
+				synctest.Wait() // the reader is idle, so only the failed write can make it read again
+
+				_, _, err = engine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+					NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+					ScheduledEventId: 7, SessionDirective: &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true},
+				})
+				require.Error(t, err)
+				_, err = engine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+					NamespaceId: tv.NamespaceID().String(),
+					TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+						TaskQueue: tv.TaskQueue().GetName(), TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+						PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: tv.StickyTaskQueue().GetName()},
+					},
+				})
+				require.NoError(t, err)
+
+				time.Sleep(time.Minute) //nolint:forbidigo // synctest's fake time: many checks of the drain, each a second apart
+				synctest.Wait()
+				pm, _, err := engine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.Nil(t, pm, "the drain never finished")
+				require.Equal(t, tc.unbinds, unbinds.Load(), "tasks drained")
+			})
 		})
 	}
 }
