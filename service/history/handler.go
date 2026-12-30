@@ -418,7 +418,7 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 }
 
 // RescheduleActivityTasks reschedules activity attempts after their worker's lease expires.
-// Each attempt is rescheduled with a retryable failure, as if its worker had reported one.
+// Each attempt counts as a heartbeat timeout: it uses the retry policy, and an activity with no retries left times out.
 // Each workflow's attempts are rescheduled in one update, and each standalone activity's attempt on its own.
 // Like AddTasks, the request covers one shard and is rejected if any token is invalid or on another shard.
 // Attempts that fail to reschedule are returned in the response so that the caller can retry them.
@@ -483,7 +483,7 @@ func (h *Handler) RescheduleActivityTasks(
 	}
 	for _, i := range standalone {
 		if err := reschedule([]int{i}, func() error {
-			return rescheduleactivitytasks.InvokeStandalone(ctx, namespaceID, tokens[i], request.GetTaskTokens()[i])
+			return rescheduleactivitytasks.InvokeStandalone(ctx, namespaceID, tokens[i])
 		}); err != nil {
 			return nil, err
 		}
