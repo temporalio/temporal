@@ -40,10 +40,10 @@ func (s *TaskQueueSuite) TestTaskValidatorBacklog() {
 			s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_ACTIVITY, tc.tasks, tc.invalid, tc.pollBeforeCleanup, nil)
 		})
 	}
-}
 
-func (s *TaskQueueSuite) TestTaskValidatorCHASMActivityBacklog() {
-	s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_ACTIVITY, 4, []int{0, 2}, 0, &activitypb.HandoffOptions{})
+	s.Run("chasm_workflow_activity", func(s *TaskQueueSuite) {
+		s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_ACTIVITY, 4, []int{0, 2}, 0, &activitypb.HandoffOptions{})
+	})
 }
 
 func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType, taskCount int, invalidPositions []int, pollBeforeCleanup int, handoffOptions *activitypb.HandoffOptions) {
