@@ -57,6 +57,7 @@
 ### END of Worker Versioning Replay Test configs
 
 ### Worker Controller Instance on CHASM, in rollout order. Each step needs the ones above it.
+### Reversal: close the migration gate, migrate CHASM WCIs back (tdbg), then turn routing off.
 #
 #workercontroller.enabled:
 # - value: true
@@ -68,12 +69,22 @@
 # - value: true
 #workercontroller.chasmCreationRolloutPercent:
 # - value: 100
+### 3. Migrate live workflow WCIs at their next continue-as-new (needs workflow version >= 5).
+#workercontroller.instanceWorkflowVersion:
+# - value: 5
+#workercontroller.enableChasmMigration:
+# - value: true
+#workercontroller.chasmMigrationRolloutPercent:
+# - value: 100
 ### Providers run inside history (default none). The test providers, for local runs only.
 #workercontroller.inProcessComputeProviders:
 # - value: ["test-invoke", "test-worker-set"]
 ### Providers served by the worker service over the compute task queue (default none; example below).
 #workercontroller.remoteComputeProviders:
 # - value: ["aws-lambda", "aws-ecs", "aws-agentcore", "gcp-cloud-run", "k8s"]
+### Must match the WCI client's task queue; cloud uses temporal-sys-worker-controller-per-ns-tq.
+#workercontroller.workflowTaskQueue:
+# - value: temporal-sys-per-ns-tq
 
 limit.maxIDLength:
   - value: 255
