@@ -23,6 +23,7 @@ import (
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	workercontrollerpb "go.temporal.io/server/chasm/lib/workercontroller/gen/workercontrollerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 )
 
@@ -279,6 +280,20 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*schedulerpb.SchedulerState]():                                        {},
 	reflect.TypeFor[*workerpb.LeaseExpiryTask]():                                          {},
 	reflect.TypeFor[*workerpb.WorkerGroupState]():                                         {},
+	reflect.TypeFor[*workercontrollerpb.ComputeProviderSpec]():                            {},
+	reflect.TypeFor[*workercontrollerpb.DeferredDecisionTask]():                           {},
+	reflect.TypeFor[*workercontrollerpb.InvokeBackoffTask]():                              {},
+	reflect.TypeFor[*workercontrollerpb.InvokeTask]():                                     {},
+	reflect.TypeFor[*workercontrollerpb.MetricsPollTimerTask]():                           {},
+	reflect.TypeFor[*workercontrollerpb.ResizeTask]():                                     {},
+	reflect.TypeFor[*workercontrollerpb.ScalingAlgorithmSpec]():                           {},
+	reflect.TypeFor[*workercontrollerpb.ScalingGroupBackoffTask]():                        {},
+	reflect.TypeFor[*workercontrollerpb.ScalingGroupSpec]():                               {},
+	reflect.TypeFor[*workercontrollerpb.ScalingGroupState]():                              {},
+	reflect.TypeFor[*workercontrollerpb.SignalVersionWorkflowTask]():                      {},
+	reflect.TypeFor[*workercontrollerpb.ValidateGroupTask]():                              {},
+	reflect.TypeFor[*workercontrollerpb.ValidateSpecTask]():                               {},
+	reflect.TypeFor[*workercontrollerpb.WorkerControllerInstanceState]():                  {},
 	reflect.TypeFor[*workflowpb.IncomingSignalData]():                                     {},
 	reflect.TypeFor[*workflowpb.NexusCancellationParentData]():                            {},
 	reflect.TypeFor[*workflowpb.NexusOperationParentData]():                               {},
@@ -1748,6 +1763,81 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 					return err
 				}
 			}
+		case *workercontrollerpb.ComputeProviderSpec:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetConfig(); v != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Config", "temporal.server.chasm.lib.workercontroller.proto.v1.ComputeProviderSpec.config"), o, v); err != nil {
+					return err
+				}
+			}
+		case *workercontrollerpb.ScalingAlgorithmSpec:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetConfig(); v != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Config", "temporal.server.chasm.lib.workercontroller.proto.v1.ScalingAlgorithmSpec.config"), o, v); err != nil {
+					return err
+				}
+			}
+		case *workercontrollerpb.ScalingGroupSpec:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetCompute(); v != nil {
+				if err := w.visit(ctx, p.field("Compute", "temporal.server.chasm.lib.workercontroller.proto.v1.ScalingGroupSpec.compute"), v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetScaling(); v != nil {
+				if err := w.visit(ctx, p.field("Scaling", "temporal.server.chasm.lib.workercontroller.proto.v1.ScalingGroupSpec.scaling"), v); err != nil {
+					return err
+				}
+			}
+		case *workercontrollerpb.ScalingGroupState:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetAlgorithmStatus(); v != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("AlgorithmStatus", "temporal.server.chasm.lib.workercontroller.proto.v1.ScalingGroupState.algorithm_status"), o, v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetLastFailure(); v != nil {
+				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.chasm.lib.workercontroller.proto.v1.ScalingGroupState.last_failure"), v); err != nil {
+					return err
+				}
+			}
+		case *workercontrollerpb.WorkerControllerInstanceState:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			for k, v := range o.GetScalingGroupSpecs() {
+				if err := w.visit(ctx, p.field("ScalingGroupSpecs", "temporal.server.chasm.lib.workercontroller.proto.v1.WorkerControllerInstanceState.scaling_group_specs").key(k), v); err != nil {
+					return err
+				}
+			}
 		case *workflowpb.UpdateState:
 			if o == nil {
 				continue
@@ -1885,6 +1975,15 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*schedulerpb.SchedulerMigrateToWorkflowTask,
 			*workerpb.LeaseExpiryTask,
 			*workerpb.WorkerGroupState,
+			*workercontrollerpb.DeferredDecisionTask,
+			*workercontrollerpb.InvokeBackoffTask,
+			*workercontrollerpb.InvokeTask,
+			*workercontrollerpb.MetricsPollTimerTask,
+			*workercontrollerpb.ResizeTask,
+			*workercontrollerpb.ScalingGroupBackoffTask,
+			*workercontrollerpb.SignalVersionWorkflowTask,
+			*workercontrollerpb.ValidateGroupTask,
+			*workercontrollerpb.ValidateSpecTask,
 			*workflowpb.IncomingSignalData,
 			*workflowpb.NexusCancellationParentData,
 			*workflowpb.NexusOperationParentData,
