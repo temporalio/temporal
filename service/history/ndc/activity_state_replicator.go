@@ -299,9 +299,8 @@ func (r *ActivityStateReplicatorImpl) syncSingleActivityState(
 		return false, nil
 	}
 
-	// sync activity with empty started ID means activity retry
 	eventTime := timestamp.TimeValue(activitySyncInfo.GetScheduledTime())
-	if activitySyncInfo.StartedEventId == common.EmptyEventID && activitySyncInfo.Attempt > activityInfo.GetAttempt() {
+	if needsActivityRetryTimer(mutableState, activityInfo, activitySyncInfo) {
 		mutableState.AddTasks(&tasks.ActivityRetryTimerTask{
 			WorkflowKey:         *workflowKey,
 			VisibilityTimestamp: eventTime,
@@ -326,6 +325,30 @@ func (r *ActivityStateReplicatorImpl) syncSingleActivityState(
 	}
 
 	return true, nil
+}
+
+// needsActivityRetryTimer returns whether applying the incoming state requires a new activity retry timer task.
+// The timer executors drop a retry timer task if its version or stamp differs from the activity's, or if its attempt is
+// lower. A higher attempt always gets a new task, even while paused. Any other change of version, attempt or stamp gets
+// one unless the activity or its workflow is paused.
+func needsActivityRetryTimer(
+	mutableState historyi.MutableState,
+	current *persistencespb.ActivityInfo,
+	incoming *historyservice.ActivitySyncInfo,
+) bool {
+	if incoming.GetStartedEventId() != common.EmptyEventID {
+		return false
+	}
+	if incoming.GetAttempt() > current.GetAttempt() {
+		return true
+	}
+	if incoming.GetVersion() == current.GetVersion() &&
+		incoming.GetAttempt() == current.GetAttempt() &&
+		incoming.GetStamp() == current.GetStamp() {
+		return false
+	}
+	// Unpausing raises the stamp and reschedules the activity, so no task is needed while paused.
+	return !incoming.GetPaused() && !mutableState.IsWorkflowExecutionStatusPaused()
 }
 
 func (r *ActivityStateReplicatorImpl) compareActivity(
