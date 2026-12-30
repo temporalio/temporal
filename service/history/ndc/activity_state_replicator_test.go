@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -29,7 +30,9 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -526,6 +529,93 @@ func (s *activityReplicatorStateSuite) TestVersionHistory_Diverge_IncomingLarger
 		common.EmptyVersion,
 	), err)
 	s.False(apply)
+}
+
+func (s *activityReplicatorStateSuite) TestSyncActivity_ReplacesObsoleteRetryTimer() {
+	const (
+		version = int64(100)
+		eventID = int64(5)
+	)
+	s.NoError(workflow.RegisterStateMachine(s.mockShard.StateMachineRegistry()))
+	s.mockClusterMetadata.EXPECT().IsVersionFromSameCluster(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+	s.mockClusterMetadata.EXPECT().GetClusterID().Return(int64(1)).AnyTimes()
+
+	for _, tc := range []struct {
+		name           string
+		workflowStatus enumspb.WorkflowExecutionStatus
+		change         func(*historyservice.ActivitySyncInfo)
+		wantTimer      bool
+	}{
+		{name: "same activity", change: func(*historyservice.ActivitySyncInfo) {}},
+		{name: "higher attempt", change: func(i *historyservice.ActivitySyncInfo) { i.Attempt++ }, wantTimer: true},
+		{name: "higher stamp", change: func(i *historyservice.ActivitySyncInfo) { i.Stamp++ }, wantTimer: true},
+		{name: "higher version, lower stamp", change: func(i *historyservice.ActivitySyncInfo) { i.Version++; i.Stamp-- }, wantTimer: true},
+		{name: "lower attempt, higher stamp", change: func(i *historyservice.ActivitySyncInfo) {
+			// As after ResetActivity during backoff: back to the first attempt, due now.
+			i.Attempt--
+			i.Stamp++
+			i.ScheduledTime = timestamppb.New(i.ScheduledTime.AsTime().Add(-time.Hour))
+		}, wantTimer: true},
+		{name: "higher stamp, started", change: func(i *historyservice.ActivitySyncInfo) {
+			i.Stamp++
+			i.StartedEventId = common.TransientEventID
+			i.StartedTime = i.ScheduledTime
+		}},
+		{name: "higher stamp, activity paused", change: func(i *historyservice.ActivitySyncInfo) { i.Stamp++; i.Paused = true }},
+		{name: "higher stamp, workflow paused", workflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED,
+			change: func(i *historyservice.ActivitySyncInfo) { i.Stamp++ }},
+	} {
+		s.Run(tc.name, func() {
+			now := time.Now().UTC()
+			ms := workflow.NewMutableState(
+				s.mockShard, s.mockShard.GetEventsCache(), s.logger, tests.GlobalNamespaceEntry, tests.WorkflowID, tests.RunID, now,
+			)
+			history := &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: eventID, Version: version}}}
+			ms.GetExecutionInfo().VersionHistories = &historyspb.VersionHistories{Histories: []*historyspb.VersionHistory{history}}
+			if tc.workflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
+				ms.GetExecutionState().Status = tc.workflowStatus
+			}
+			activity := &persistencespb.ActivityInfo{
+				Version:          version,
+				ScheduledEventId: eventID,
+				ActivityType:     &commonpb.ActivityType{Name: "activity-type"},
+				ScheduledTime:    timestamppb.New(now.Add(time.Hour)),
+				StartedEventId:   common.EmptyEventID,
+				Attempt:          2,
+				Stamp:            1,
+			}
+			ms.GetPendingActivityInfos()[eventID] = activity
+			incoming := &historyservice.ActivitySyncInfo{
+				Version:          activity.Version,
+				VersionHistory:   history,
+				ScheduledEventId: eventID,
+				ScheduledTime:    activity.ScheduledTime,
+				StartedEventId:   activity.StartedEventId,
+				Attempt:          activity.Attempt,
+				Stamp:            activity.Stamp,
+			}
+			tc.change(incoming)
+
+			key := ms.GetWorkflowKey()
+			applied, err := s.nDCActivityStateReplicator.syncSingleActivityState(&key, ms, incoming)
+			s.Require().NoError(err)
+			s.Require().True(applied)
+
+			timers := ms.PopTasks()[tasks.CategoryTimer]
+			if !tc.wantTimer {
+				s.Require().Empty(timers)
+				return
+			}
+			s.Require().Equal([]tasks.Task{&tasks.ActivityRetryTimerTask{
+				WorkflowKey:         key,
+				VisibilityTimestamp: incoming.ScheduledTime.AsTime(),
+				EventID:             eventID,
+				Version:             incoming.Version,
+				Attempt:             incoming.Attempt,
+				Stamp:               incoming.Stamp,
+			}}, timers)
+		})
+	}
 }
 
 func (s *activityReplicatorStateSuite) TestSyncActivity_WorkflowNotFound() {
