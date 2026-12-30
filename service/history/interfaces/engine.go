@@ -40,10 +40,6 @@ type (
 		RespondWorkflowTaskFailed(ctx context.Context, request *historyservice.RespondWorkflowTaskFailedRequest) error
 		RespondActivityTaskCompleted(ctx context.Context, request *historyservice.RespondActivityTaskCompletedRequest) (*historyservice.RespondActivityTaskCompletedResponse, error)
 		RespondActivityTaskFailed(ctx context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error)
-		// RescheduleActivityTasks redispatches the activity tasks identified by the tokens, which must all belong to
-		// one workflow execution. Each rescheduled attempt counts as a heartbeat timeout: it uses the retry policy, and
-		// an activity with no retries left times out. Tasks that are no longer running are skipped. The batch is
-		// applied atomically.
 		RescheduleActivityTasks(ctx context.Context, namespaceID namespace.ID, tokens []*tokenspb.Task) error
 		RespondActivityTaskCanceled(ctx context.Context, request *historyservice.RespondActivityTaskCanceledRequest) (*historyservice.RespondActivityTaskCanceledResponse, error)
 		RecordActivityTaskHeartbeat(ctx context.Context, request *historyservice.RecordActivityTaskHeartbeatRequest) (*historyservice.RecordActivityTaskHeartbeatResponse, error)

@@ -694,8 +694,10 @@ func (e *historyEngineImpl) RespondActivityTaskFailed(
 	return respondactivitytaskfailed.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
 }
 
-// RescheduleActivityTasks times out the running attempts of one workflow's activities as heartbeat timeouts, in a
-// single update.
+// RescheduleActivityTasks redispatches the activity tasks identified by the tokens, which must all belong to one
+// workflow execution. Each rescheduled attempt counts as a heartbeat timeout: it uses the retry policy, and an
+// activity with no retries left times out. Tasks that are no longer running are skipped. The batch is applied
+// atomically.
 func (e *historyEngineImpl) RescheduleActivityTasks(
 	ctx context.Context,
 	namespaceID namespace.ID,
