@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/worker_versioning"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -37,6 +38,13 @@ type (
 	}
 
 	HistoryBuilderState int
+
+	// EventWriteOptions specifies the timestamp and placement of one history event.
+	// The zero value uses the builder clock and normal buffering rules.
+	EventWriteOptions struct {
+		EventTime       time.Time
+		bypassBuffering bool
+	}
 
 	HistoryMutation struct {
 		// events to be persisted to events table
@@ -75,6 +83,11 @@ type (
 
 	BufferedEventFilter = func(*historypb.HistoryEvent) bool
 )
+
+// WithoutBuffering requests an immediate write without flushing other buffered events.
+func WithoutBuffering(eventTime time.Time) EventWriteOptions {
+	return EventWriteOptions{EventTime: eventTime, bypassBuffering: true}
+}
 
 func New(
 	timeSource clock.TimeSource,
@@ -173,6 +186,16 @@ func NewImmutableForUpdateNextEventID(lastVersionHistoryItem *historyspb.Version
 
 func (b *HistoryBuilder) IsDirty() bool {
 	return b.EventStore.IsDirty()
+}
+
+func (b *HistoryBuilder) addWithOptions(
+	event *historypb.HistoryEvent,
+	options EventWriteOptions,
+) (*historypb.HistoryEvent, int64) {
+	if !options.EventTime.IsZero() {
+		event.EventTime = timestamppb.New(options.EventTime)
+	}
+	return b.addWithPlacement(event, options.bypassBuffering)
 }
 
 // AddWorkflowExecutionStartedEvent
@@ -340,9 +363,10 @@ func (b *HistoryBuilder) AddActivityTaskScheduledEvent(
 	workflowTaskCompletedEventID int64,
 	command *commandpb.ScheduleActivityTaskCommandAttributes,
 	ns namespace.Name,
+	options EventWriteOptions,
 ) (*historypb.HistoryEvent, int64) {
 	event := b.CreateActivityTaskScheduledEvent(workflowTaskCompletedEventID, command)
-	event, batchID := b.add(event)
+	event, batchID := b.addWithOptions(event, options)
 
 	if payloadSize := command.Input.Size(); payloadSize > 0 {
 		b.metricsHandler.Counter(metrics.ActivityPayloadSize.Name()).Record(
@@ -372,9 +396,10 @@ func (b *HistoryBuilder) AddActivityTaskStartedEvent(
 	lastFailure *failurepb.Failure,
 	versioningStamp *commonpb.WorkerVersionStamp,
 	redirectCounter int64,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateActivityTaskStartedEvent(scheduledEventID, attempt, requestID, identity, lastFailure, versioningStamp, redirectCounter)
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 	return event
 }
 
@@ -384,9 +409,10 @@ func (b *HistoryBuilder) AddActivityTaskCompletedEvent(
 	identity string,
 	result *commonpb.Payloads,
 	ns namespace.Name,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateActivityTaskCompletedEvent(scheduledEventID, startedEventID, identity, result)
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 
 	if payloadSize := result.Size(); payloadSize > 0 {
 		b.metricsHandler.Counter(metrics.ActivityPayloadSize.Name()).Record(
@@ -405,6 +431,7 @@ func (b *HistoryBuilder) AddActivityTaskFailedEvent(
 	retryState enumspb.RetryState,
 	identity string,
 	ns namespace.Name,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateActivityTaskFailedEvent(
 		scheduledEventID,
@@ -414,7 +441,7 @@ func (b *HistoryBuilder) AddActivityTaskFailedEvent(
 		identity,
 	)
 
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 
 	if payloadSize := failure.Size(); payloadSize > 0 {
 		b.metricsHandler.Counter(metrics.ActivityPayloadSize.Name()).Record(
@@ -431,6 +458,7 @@ func (b *HistoryBuilder) AddActivityTaskTimedOutEvent(
 	startedEventID int64,
 	timeoutFailure *failurepb.Failure,
 	retryState enumspb.RetryState,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateActivityTaskTimedOutEvent(
 		scheduledEventID,
@@ -439,7 +467,7 @@ func (b *HistoryBuilder) AddActivityTaskTimedOutEvent(
 		retryState,
 	)
 
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 	return event
 }
 
@@ -556,20 +584,22 @@ func (b *HistoryBuilder) AddContinuedAsNewEvent(
 func (b *HistoryBuilder) AddTimerStartedEvent(
 	workflowTaskCompletedEventID int64,
 	command *commandpb.StartTimerCommandAttributes,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateTimerStartedEvent(workflowTaskCompletedEventID, command)
 
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 	return event
 }
 
 func (b *HistoryBuilder) AddTimerFiredEvent(
 	startedEventID int64,
 	timerID string,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateTimerFiredEvent(startedEventID, timerID)
 
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 	return event
 }
 
@@ -589,6 +619,7 @@ func (b *HistoryBuilder) AddActivityTaskCanceledEvent(
 	latestCancelRequestedEventID int64,
 	details *commonpb.Payloads,
 	identity string,
+	options EventWriteOptions,
 ) *historypb.HistoryEvent {
 	event := b.CreateActivityTaskCanceledEvent(
 		scheduledEventID,
@@ -598,7 +629,7 @@ func (b *HistoryBuilder) AddActivityTaskCanceledEvent(
 		identity,
 	)
 
-	event, _ = b.add(event)
+	event, _ = b.addWithOptions(event, options)
 	return event
 }
 

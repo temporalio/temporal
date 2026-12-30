@@ -827,6 +827,7 @@ func (s *historyBuilderSuite) TestActivityTaskScheduled() {
 		workflowTaskCompletionEventID,
 		attributes,
 		defaultNamespace,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -865,6 +866,7 @@ func (s *historyBuilderSuite) TestActivityTaskStarted() {
 		testFailure,
 		stamp,
 		int64(0),
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -918,6 +920,7 @@ func (s *historyBuilderSuite) TestActivityTaskCompleted() {
 		testIdentity,
 		testPayloads,
 		defaultNamespace,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -948,6 +951,7 @@ func (s *historyBuilderSuite) TestActivityTaskFailed() {
 		retryState,
 		testIdentity,
 		defaultNamespace,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -977,6 +981,7 @@ func (s *historyBuilderSuite) TestActivityTaskTimeout() {
 		startedEventID,
 		testFailure,
 		retryState,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -1006,6 +1011,7 @@ func (s *historyBuilderSuite) TestActivityTaskCancelled() {
 		cancelRequestedEventID,
 		testPayloads,
 		testIdentity,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -1026,6 +1032,42 @@ func (s *historyBuilderSuite) TestActivityTaskCancelled() {
 	}, event)
 }
 
+func TestActivityOutcomeInCommandOrder(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	timeSource := clock.NewEventTimeSource()
+	timeSource.Update(now)
+	builder := New(timeSource, nil, 1, 42, nil, metrics.NoopMetricsHandler, dynamicconfig.GetIntPropertyFn(0))
+	signal := builder.AddWorkflowExecutionSignaledEvent("signal", nil, "", nil, nil, "", nil)
+
+	startTime := now.Add(-2*time.Second + time.Nanosecond)
+	outcomeTime := now.Add(-time.Second + 500*time.Nanosecond)
+	started := builder.AddActivityTaskStartedEvent(
+		41, 1, "request", "worker", nil, nil, 0,
+		WithoutBuffering(startTime),
+	)
+	completed := builder.AddActivityTaskCompletedEvent(
+		41, common.TransientEventID, "worker", nil, defaultNamespace,
+		WithoutBuffering(outcomeTime),
+	)
+	fired := builder.AddTimerFiredEvent(39, "timer", EventWriteOptions{EventTime: outcomeTime})
+
+	require.Equal(t, []*historypb.HistoryEvent{started, completed}, builder.memLatestBatch)
+	require.Equal(t, int64(42), started.GetEventId())
+	require.Equal(t, int64(43), completed.GetEventId())
+	require.Equal(t, started.GetEventId(), completed.GetActivityTaskCompletedEventAttributes().GetStartedEventId())
+	require.Equal(t, startTime, started.GetEventTime().AsTime())
+	require.Equal(t, outcomeTime, completed.GetEventTime().AsTime())
+	require.Equal(t, proto.Size(started)+proto.Size(completed), builder.memLatestBatchSize)
+
+	require.Equal(t, []*historypb.HistoryEvent{signal, fired}, builder.memBufferBatch)
+	require.Equal(t, int64(common.BufferedEventID), signal.GetEventId())
+	require.Equal(t, now, signal.GetEventTime().AsTime())
+	require.Equal(t, int64(common.BufferedEventID), fired.GetEventId())
+	require.Equal(t, outcomeTime, fired.GetEventTime().AsTime())
+}
+
 /* activity tasks */
 
 /* timer */
@@ -1040,6 +1082,7 @@ func (s *historyBuilderSuite) TestTimerStarted() {
 	event := s.historyBuilder.AddTimerStartedEvent(
 		workflowTaskCompletionEventID,
 		attributes,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -1064,6 +1107,7 @@ func (s *historyBuilderSuite) TestTimerFired() {
 	event := s.historyBuilder.AddTimerFiredEvent(
 		startedEventID,
 		timerID,
+		EventWriteOptions{},
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{

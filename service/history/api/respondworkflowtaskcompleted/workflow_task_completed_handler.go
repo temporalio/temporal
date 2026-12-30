@@ -302,7 +302,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	// all the way down but it requires a bigger refactor of the mutable state interface.
 	switch command.GetCommandType() {
 	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
-		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), false)
+		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), false, time.Time{})
 
 	case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 		historyEvent, err = handler.handleCommandCompleteWorkflow(ctx, command.GetCompleteWorkflowExecutionCommandAttributes())
@@ -314,7 +314,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent, err = handler.handleCommandCancelWorkflow(ctx, command.GetCancelWorkflowExecutionCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_START_TIMER:
-		historyEvent, err = handler.handleCommandStartTimer(ctx, command.GetStartTimerCommandAttributes())
+		historyEvent, err = handler.handleCommandStartTimer(ctx, command.GetStartTimerCommandAttributes(), time.Time{})
 
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
 		historyEvent, err = handler.handleCommandRequestCancelActivity(command.GetRequestCancelActivityTaskCommandAttributes())
@@ -509,6 +509,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	ctx context.Context,
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
 	local bool,
+	eventTime time.Time,
 ) (*historypb.HistoryEvent, *handleCommandResponse, error) {
 	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceID := namespace.ID(executionInfo.NamespaceId)
@@ -601,17 +602,23 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		return nil, nil, handler.badLocalExecution("Activity routing is not eligible for local execution")
 	}
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
-	bypassActivityTaskGeneration := eagerStartActivity || local
+	bypassActivityTaskGeneration := eagerStartActivity
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
 		bypassActivityTaskGeneration = true
 		eagerStartActivity = false
 	}
 
-	event, _, err := handler.mutableState.AddActivityTaskScheduledEvent(
-		handler.workflowTaskCompletedID,
-		attr,
-		bypassActivityTaskGeneration,
-	)
+	var event *historypb.HistoryEvent
+	var err error
+	if local {
+		event, _, err = handler.mutableState.AddLocalExecutionActivityTaskScheduledEvent(
+			handler.workflowTaskCompletedID, attr, eventTime,
+		)
+	} else {
+		event, _, err = handler.mutableState.AddActivityTaskScheduledEvent(
+			handler.workflowTaskCompletedID, attr, bypassActivityTaskGeneration,
+		)
+	}
 	if err != nil {
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
 	}
@@ -948,6 +955,7 @@ func (handler *workflowTaskCompletedHandler) flushWorkerCommandsTasks() error {
 func (handler *workflowTaskCompletedHandler) handleCommandStartTimer(
 	_ context.Context,
 	attr *commandpb.StartTimerCommandAttributes,
+	eventTime time.Time,
 ) (*historypb.HistoryEvent, error) {
 	if err := handler.validateCommandAttr(
 		func() (enumspb.WorkflowTaskFailedCause, error) {
@@ -957,7 +965,13 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartTimer(
 		return nil, err
 	}
 
-	event, _, err := handler.mutableState.AddTimerStartedEvent(handler.workflowTaskCompletedID, attr)
+	var event *historypb.HistoryEvent
+	var err error
+	if eventTime.IsZero() {
+		event, _, err = handler.mutableState.AddTimerStartedEvent(handler.workflowTaskCompletedID, attr)
+	} else {
+		event, _, err = handler.mutableState.AddLocalExecutionTimerStartedEvent(handler.workflowTaskCompletedID, attr, eventTime)
+	}
 	if err != nil {
 		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_START_TIMER_DUPLICATE_ID, err)
 	}

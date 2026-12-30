@@ -88,12 +88,16 @@ type (
 
 		AddActivityTaskCancelRequestedEvent(int64, int64, string) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error)
 		AddActivityTaskCanceledEvent(int64, int64, int64, *commonpb.Payloads, string) (*historypb.HistoryEvent, error)
+		AddLocalExecutionActivityTaskCanceledEvent(int64, int64, int64, *commonpb.Payloads, string, time.Time) (*historypb.HistoryEvent, error)
 		AddWorkerCommandsTasks(commands []*workerpb.WorkerCommand, controlQueue string) error
 		GenerateActivityCancelCommandsForClose() error
 		GenerateActivityTask(scheduledEventID int64) error
 		AddActivityTaskCompletedEvent(int64, int64, *workflowservice.RespondActivityTaskCompletedRequest) (*historypb.HistoryEvent, error)
+		AddLocalExecutionActivityTaskCompletedEvent(int64, int64, *workflowservice.RespondActivityTaskCompletedRequest, time.Time) (*historypb.HistoryEvent, error)
 		AddActivityTaskFailedEvent(int64, int64, *failurepb.Failure, enumspb.RetryState, string, *commonpb.WorkerVersionStamp) (*historypb.HistoryEvent, error)
+		AddLocalExecutionActivityTaskFailedEvent(int64, int64, *failurepb.Failure, enumspb.RetryState, string, time.Time) (*historypb.HistoryEvent, error)
 		AddActivityTaskScheduledEvent(int64, *commandpb.ScheduleActivityTaskCommandAttributes, bool) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error)
+		AddLocalExecutionActivityTaskScheduledEvent(int64, *commandpb.ScheduleActivityTaskCommandAttributes, time.Time) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error)
 		AddActivityTaskStartedEvent(
 			*persistencespb.ActivityInfo,
 			int64,
@@ -105,7 +109,17 @@ type (
 			string, // workerControlTaskQueue
 			*clockspb.VectorClock, // startedClock
 		) (*historypb.HistoryEvent, error)
+		AddLocalExecutionActivityTaskStartedEvent(
+			*persistencespb.ActivityInfo,
+			string, // requestID
+			string, // identity
+			*commonpb.WorkerVersionStamp,
+			string, // workerControlTaskQueue
+			*clockspb.VectorClock, // startedClock
+			time.Time, // eventTime
+		) (*historypb.HistoryEvent, error)
 		AddActivityTaskTimedOutEvent(int64, int64, *failurepb.Failure, enumspb.RetryState) (*historypb.HistoryEvent, error)
+		AddLocalExecutionActivityTaskTimedOutEvent(int64, int64, *failurepb.Failure, enumspb.RetryState, time.Time) (*historypb.HistoryEvent, error)
 		AddChildWorkflowExecutionCanceledEvent(int64, *commonpb.WorkflowExecution, *historypb.WorkflowExecutionCanceledEventAttributes) (*historypb.HistoryEvent, error)
 		AddChildWorkflowExecutionCompletedEvent(int64, *commonpb.WorkflowExecution, *historypb.WorkflowExecutionCompletedEventAttributes) (*historypb.HistoryEvent, error)
 		AddChildWorkflowExecutionFailedEvent(int64, *commonpb.WorkflowExecution, *historypb.WorkflowExecutionFailedEventAttributes) (*historypb.HistoryEvent, error)
@@ -137,7 +151,9 @@ type (
 		AddTimeoutWorkflowEvent(enumspb.RetryState, string) (*historypb.HistoryEvent, error)
 		AddTimerCanceledEvent(int64, *commandpb.CancelTimerCommandAttributes, string) (*historypb.HistoryEvent, error)
 		AddTimerFiredEvent(string) (*historypb.HistoryEvent, error)
+		AddLocalExecutionTimerFiredEvent(string, time.Time) (*historypb.HistoryEvent, error)
 		AddTimerStartedEvent(int64, *commandpb.StartTimerCommandAttributes) (*historypb.HistoryEvent, *persistencespb.TimerInfo, error)
+		AddLocalExecutionTimerStartedEvent(int64, *commandpb.StartTimerCommandAttributes, time.Time) (*historypb.HistoryEvent, *persistencespb.TimerInfo, error)
 		AddUpsertWorkflowSearchAttributesEvent(int64, *commandpb.UpsertWorkflowSearchAttributesCommandAttributes) (*historypb.HistoryEvent, error)
 		AddWorkflowPropertiesModifiedEvent(int64, *commandpb.ModifyWorkflowPropertiesCommandAttributes) (*historypb.HistoryEvent, error)
 		AddWorkflowExecutionCancelRequestedEvent(*historyservice.RequestCancelWorkflowExecutionRequest) (*historypb.HistoryEvent, error)
@@ -353,7 +369,6 @@ type (
 		ApplyWorkflowExecutionUpdateCompletedEvent(event *historypb.HistoryEvent, batchID int64) error
 		SetCurrentBranchToken(branchToken []byte) error
 		SetHistoryBuilder(hBuilder *historybuilder.HistoryBuilder)
-		WithLocalExecutionHistoryEvents(eventTime time.Time, record func() error) error
 		SetHistoryTree(executionTimeout *durationpb.Duration, runTimeout *durationpb.Duration, treeID string) error
 		SetBaseWorkflow(
 			baseRunID string,

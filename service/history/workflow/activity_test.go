@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/service/history/historybuilder"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
@@ -664,7 +665,7 @@ func (s *activitySuite) TestActivitySessionMembershipSurvivesHistoryAndRetry() {
 				ScheduleToCloseTimeout: durationpb.New(time.Minute),
 				SessionOptions:         tc.options,
 			}
-			event, batchID := mutableState.hBuilder.AddActivityTaskScheduledEvent(4, command, tests.Namespace)
+			event, batchID := mutableState.hBuilder.AddActivityTaskScheduledEvent(4, command, tests.Namespace, historybuilder.EventWriteOptions{})
 			data, err := proto.Marshal(event)
 			require.NoError(t, err)
 			restoredEvent := &historypb.HistoryEvent{}

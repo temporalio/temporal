@@ -102,19 +102,6 @@ func (handler *workflowTaskCompletedHandler) badLocalExecution(message string) e
 	)
 }
 
-func (handler *workflowTaskCompletedHandler) writeLocalExecutionEvent(
-	eventTime time.Time,
-	write func() (*historypb.HistoryEvent, error),
-) (*historypb.HistoryEvent, error) {
-	var event *historypb.HistoryEvent
-	err := handler.mutableState.WithLocalExecutionHistoryEvents(eventTime, func() error {
-		var err error
-		event, err = write()
-		return err
-	})
-	return event, err
-}
-
 func (handler *workflowTaskCompletedHandler) handleCommandScheduleLocalExecutionActivity(
 	ctx context.Context,
 	attr *commandpb.LocalExecutionActivityScheduledCommandAttributes,
@@ -123,10 +110,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleLocalExecution
 	if !valid {
 		return nil, handler.badLocalExecution(invalidLocalExecutionCommandTime)
 	}
-	event, err := handler.writeLocalExecutionEvent(eventTime, func() (*historypb.HistoryEvent, error) {
-		event, _, err := handler.handleCommandScheduleActivity(ctx, attr.GetActivity(), true)
-		return event, err
-	})
+	event, _, err := handler.handleCommandScheduleActivity(ctx, attr.GetActivity(), true, eventTime)
 	if err != nil || handler.stopProcessing {
 		return nil, err
 	}
@@ -253,19 +237,10 @@ func (handler *workflowTaskCompletedHandler) recordLocalExecutionAttempt(
 	}
 	buildID := handler.mutableState.GetAssignedBuildId()
 	stamp := &commonpb.WorkerVersionStamp{UseVersioning: buildID != "", BuildId: buildID}
-	return handler.mutableState.WithLocalExecutionHistoryEvents(started, func() error {
-		_, err := handler.mutableState.AddActivityTaskStartedEvent(
-			ai, ai.GetScheduledEventId(), uuid.NewString(), handler.identity, stamp, nil, nil, handler.workerControlTaskQueue, clock,
-		)
-		if err != nil {
-			return err
-		}
-		// With a retry policy the normal start path records a transient start using server time.
-		return handler.mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-			info.StartedTime = timestamppb.New(started)
-			return nil
-		})
-	})
+	_, err = handler.mutableState.AddLocalExecutionActivityTaskStartedEvent(
+		ai, uuid.NewString(), handler.identity, stamp, handler.workerControlTaskQueue, clock, started,
+	)
+	return err
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandResolveLocalExecutionActivity(
@@ -280,16 +255,14 @@ func (handler *workflowTaskCompletedHandler) handleCommandResolveLocalExecutionA
 		return nil, err
 	}
 	report := enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED.String()
-	return handler.writeLocalExecutionEvent(finished, func() (*historypb.HistoryEvent, error) {
-		switch outcome := attr.GetOutcome().(type) {
-		case *commandpb.LocalExecutionActivityResolvedCommandAttributes_Completed_:
-			return handler.completeLocalExecutionActivity(ai, attr.GetLastAttempt(), outcome.Completed, finished, report)
-		case *commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed_:
-			return handler.failLocalExecutionActivity(ai, attr.GetLastAttempt(), outcome.Failed, finished, report)
-		default:
-			return nil, handler.badLocalExecution("local Activity resolution is missing its outcome")
-		}
-	})
+	switch outcome := attr.GetOutcome().(type) {
+	case *commandpb.LocalExecutionActivityResolvedCommandAttributes_Completed_:
+		return handler.completeLocalExecutionActivity(ai, attr.GetLastAttempt(), outcome.Completed, finished, report)
+	case *commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed_:
+		return handler.failLocalExecutionActivity(ai, attr.GetLastAttempt(), outcome.Failed, finished, report)
+	default:
+		return nil, handler.badLocalExecution("local Activity resolution is missing its outcome")
+	}
 }
 
 func (handler *workflowTaskCompletedHandler) completeLocalExecutionActivity(
@@ -305,8 +278,12 @@ func (handler *workflowTaskCompletedHandler) completeLocalExecutionActivity(
 	if err := handler.recordLocalExecutionAttempt(ai, lastAttempt, finished, false, report); err != nil || handler.stopProcessing {
 		return nil, err
 	}
-	return handler.mutableState.AddActivityTaskCompletedEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(),
-		&workflowservice.RespondActivityTaskCompletedRequest{Identity: handler.identity, Result: completed.GetResult()})
+	return handler.mutableState.AddLocalExecutionActivityTaskCompletedEvent(
+		ai.GetScheduledEventId(),
+		ai.GetStartedEventId(),
+		&workflowservice.RespondActivityTaskCompletedRequest{Identity: handler.identity, Result: completed.GetResult()},
+		finished,
+	)
 }
 
 func (handler *workflowTaskCompletedHandler) failLocalExecutionActivity(
@@ -331,8 +308,8 @@ func (handler *workflowTaskCompletedHandler) failLocalExecutionActivity(
 		return nil, err
 	}
 	if canceled != nil {
-		return handler.mutableState.AddActivityTaskCanceledEvent(
-			ai.GetScheduledEventId(), ai.GetStartedEventId(), ai.GetCancelRequestId(), canceled.GetDetails(), handler.identity,
+		return handler.mutableState.AddLocalExecutionActivityTaskCanceledEvent(
+			ai.GetScheduledEventId(), ai.GetStartedEventId(), ai.GetCancelRequestId(), canceled.GetDetails(), handler.identity, finished,
 		)
 	}
 	retryState := failed.GetRetryState()
@@ -343,9 +320,13 @@ func (handler *workflowTaskCompletedHandler) failLocalExecutionActivity(
 		return nil, handler.badLocalExecution("local Activity failure must report a terminal retry state")
 	}
 	if activityFailure.GetTimeoutFailureInfo() != nil {
-		return handler.mutableState.AddActivityTaskTimedOutEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(), proto.CloneOf(activityFailure), retryState)
+		return handler.mutableState.AddLocalExecutionActivityTaskTimedOutEvent(
+			ai.GetScheduledEventId(), ai.GetStartedEventId(), proto.CloneOf(activityFailure), retryState, finished,
+		)
 	}
-	return handler.mutableState.AddActivityTaskFailedEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(), activityFailure, retryState, handler.identity, nil)
+	return handler.mutableState.AddLocalExecutionActivityTaskFailedEvent(
+		ai.GetScheduledEventId(), ai.GetStartedEventId(), activityFailure, retryState, handler.identity, finished,
+	)
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandFireLocalExecutionTimer(
@@ -360,9 +341,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandFireLocalExecutionTime
 		fired.Before(timer.GetExpiryTime().AsTime()) {
 		return nil, handler.badLocalExecution("local timer firing does not match a due timer in this completion")
 	}
-	return handler.writeLocalExecutionEvent(fired, func() (*historypb.HistoryEvent, error) {
-		return handler.mutableState.AddTimerFiredEvent(attr.GetTimerId())
-	})
+	return handler.mutableState.AddLocalExecutionTimerFiredEvent(attr.GetTimerId(), fired)
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandStartLocalExecutionTimer(
@@ -373,9 +352,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartLocalExecutionTim
 	if !valid {
 		return nil, handler.badLocalExecution(invalidLocalExecutionCommandTime)
 	}
-	event, err := handler.writeLocalExecutionEvent(eventTime, func() (*historypb.HistoryEvent, error) {
-		return handler.handleCommandStartTimer(ctx, attr.GetTimer())
-	})
+	event, err := handler.handleCommandStartTimer(ctx, attr.GetTimer(), eventTime)
 	if err != nil || handler.stopProcessing {
 		return nil, err
 	}
@@ -485,16 +462,14 @@ func (handler *workflowTaskCompletedHandler) adoptRunningLocalExecutionActivity(
 	if err != nil || retryState == enumspb.RETRY_STATE_IN_PROGRESS {
 		return nil, err
 	}
-	return nil, handler.mutableState.WithLocalExecutionHistoryEvents(completedTime, func() error {
-		_, err := handler.mutableState.AddActivityTaskFailedEvent(
-			ai.GetScheduledEventId(), ai.GetStartedEventId(), heartbeatFailure, retryState, handler.identity, nil,
-		)
-		if err != nil {
-			return err
-		}
-		handler.localExecution.undeliveredOutcome = true
-		return nil
-	})
+	_, err = handler.mutableState.AddLocalExecutionActivityTaskFailedEvent(
+		ai.GetScheduledEventId(), ai.GetStartedEventId(), heartbeatFailure, retryState, handler.identity, completedTime,
+	)
+	if err != nil {
+		return nil, err
+	}
+	handler.localExecution.undeliveredOutcome = true
+	return nil, nil
 }
 
 func (handler *workflowTaskCompletedHandler) adoptLocalExecutionRetry(
