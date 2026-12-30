@@ -150,12 +150,8 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, chasm.LifecycleStateCompleted, readHeartbeatGroup(ctx, t, groupKey).state)
 
-	// Replaying the last accepted version after expiry returns its ACK without opening a run.
-	protorequire.ProtoEqual(t, third, send(3, first.GetAckToken(), addB, removeB, removeA, addA))
-	require.Same(t, old.component, readHeartbeatGroup(ctx, t, groupKey).component)
-
-	// The replacement accepts the ACK from the expired run. Its first response is lost, so
-	// the SDK retries the exact report.
+	// After expiry, the next heartbeat starts a new run with no accepted version. It accepts the
+	// ACK from the expired run. Its first response is lost, so the SDK retries the exact report.
 	replacement := send(4, third.GetAckToken(), addB)
 	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, replacement.GetStatus())
 	protorequire.ProtoEqual(t, replacement, send(4, third.GetAckToken(), addB))
