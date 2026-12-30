@@ -84,6 +84,10 @@ func (l ClockedRateLimiter) Wait(ctx context.Context) error {
 // the original method uses time.Now(), and does not allow us to pass in a time.Time. Fortunately, it can be built on
 // top of ReserveN. However, there are some optimizations that we can make.
 func (l ClockedRateLimiter) WaitN(ctx context.Context, token int) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %v", ErrRateLimiterWaitInterrupted, err)
+	}
+
 	reservation := ClockedReservation{l.rateLimiter.ReserveN(l.timeSource.Now(), token), l.timeSource}
 	if !reservation.OK() {
 		return fmt.Errorf("%w: WaitN(n=%d)", ErrRateLimiterReservationCannotBeMade, token)

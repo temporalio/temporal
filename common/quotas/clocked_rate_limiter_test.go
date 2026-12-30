@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/quotas"
 	"golang.org/x/time/rate"
@@ -88,6 +89,19 @@ func TestClockedRateLimiter_Wait_Ok(t *testing.T) {
 	assert.NoError(t, rl.Wait(ctx))
 }
 
+func TestClockedRateLimiterWaitNAlreadyCanceled(t *testing.T) {
+	t.Parallel()
+
+	ts := clock.NewEventTimeSource()
+	rl := quotas.NewClockedRateLimiter(rate.NewLimiter(1, 2), ts)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.ErrorIs(t, rl.WaitN(ctx, 2), quotas.ErrRateLimiterWaitInterrupted)
+	// The next request should still have the full burst without advancing time.
+	require.True(t, rl.AllowN(ts.Now(), 2))
+}
+
 func TestClockedRateLimiter_Wait_Canceled(t *testing.T) {
 	t.Parallel()
 
@@ -124,7 +138,7 @@ func TestClockedRateLimiter_Wait_DeadlineWouldExceed(t *testing.T) {
 
 	ctx := context.Background()
 
-	ctx, cancel := context.WithDeadline(ctx, ts.Now().Add(500*time.Millisecond))
+	ctx, cancel := clock.ContextWithTimeout(ctx, 500*time.Millisecond, ts)
 	t.Cleanup(cancel)
 	assert.ErrorIs(t, rl.Wait(ctx), quotas.ErrRateLimiterReservationWouldExceedContextDeadline)
 }
