@@ -2136,6 +2136,7 @@ See DynamicRateLimitingParams comments for more details.`,
 		"history.enableLocalWorkflowExecution",
 		false,
 		`EnableLocalWorkflowExecution lets History offer local execution of timers and regular Activities when it starts a Workflow Task.
+		It also allows eager Activity dispatch, subject to Matching grants when required.
 		Enable it only on unversioned queues that do not depend on Matching to enforce Activity dispatch limits or placement.
 		Disabling it stops new offers without revoking offers for tasks already started.`,
 	)

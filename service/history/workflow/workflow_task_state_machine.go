@@ -608,7 +608,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 			!m.ms.IsWorkflowExecutionStatusPaused() &&
 			m.ms.executionInfo.GetTimeSkippingInfo() == nil &&
 			sessionInfo == nil && m.ms.SessionWorkerQueue() == "" &&
-			m.ms.config.EnableActivityEagerExecution(namespaceName) &&
 			!m.ms.config.EnableActivityEagerDispatchCheck(namespaceName)
 		startedEvent = m.ms.hBuilder.AddWorkflowTaskStartedEvent(
 			scheduledEventID,

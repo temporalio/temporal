@@ -585,14 +585,16 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	newVersioningUsed := handler.mutableState.GetExecutionInfo().GetAssignedBuildId() != ""
 	versioningUsed := oldVersioningUsed || newVersioningUsed
 
-	// Enable eager activity start if dynamic config enables it and either 1. workflow doesn't use versioning,
-	// or 2. workflow uses versioning and activity intends to use a compatible version (since a
+	// Enable eager Activity start if the namespace enables eager Activities or Local Execution and either
+	// 1. the workflow doesn't use versioning, or 2. the Activity uses a compatible version (since a
 	// worker is obviously compatible with itself and we are okay dispatching an eager task knowing that there may be a
 	// newer "default" compatible version).
 	// Note that if `UseWorkflowBuildId` is false, it implies that the activity should run on the "default" version
 	// for the task queue.
-	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
-		(!versioningUsed || attr.UseWorkflowBuildId)
+	eagerStartActivity := attr.GetRequestEagerExecution() &&
+		(handler.config.EnableActivityEagerExecution(namespaceName) ||
+			handler.config.EnableLocalWorkflowExecution(namespaceName)) &&
+		(!versioningUsed || attr.GetUseWorkflowBuildId())
 
 	if local && (attr.GetRequestEagerExecution() || attr.GetTaskQueue().GetName() != executionInfo.GetTaskQueue() ||
 		(versioningUsed && !attr.GetUseWorkflowBuildId())) {

@@ -845,12 +845,18 @@ func (s *localExecutionSuite) TestAdvertisesOnEagerStart() {
 		{name: "disabled by default"},
 		{name: "enabled for the namespace", localEnabled: true, wantOffer: true},
 		{
-			name: "eager Activities disabled", localEnabled: true,
-			options: []testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, false)},
+			name:         "standalone eager flag disabled",
+			localEnabled: true,
+			options:      []testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, false)},
+			wantOffer:    true,
 		},
 		{
-			name: "Matching grant required", localEnabled: true,
-			options: []testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true)},
+			name:         "Matching grant required",
+			localEnabled: true,
+			options: []testcore.TestOption{
+				testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, false),
+				testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
+			},
 		},
 		{
 			name: "time skipping enabled", localEnabled: true,
