@@ -26,9 +26,9 @@ func newHandler() *handler {
 //   - When the lease expires, we close the current run.
 //   - When we receive a heartbeat later, it reuses the grouping key to create a new run.
 func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error) {
-	// TODO: Once activity binding tracking is added, avoid creating or renewing
-	// runs for groups with no tracked activities. Let the lease timer expire.
-	// If a later heartbeat reports activity bindings, create a new run.
+	// TODO: Avoid creating or renewing runs for groups with no tracked activities.
+	// Let the lease timer expire. If a later heartbeat reports activity bindings,
+	// create a new run.
 	key := chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetWorkerGroupingKey()}
 	var previousState *workerstatepb.WorkerGroupState
 	var readPrevious bool
@@ -43,10 +43,8 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 				return nil, serviceerror.NewUnavailable("worker group expired while reading its heartbeat state")
 			}
 			// The expired run reschedules its own bindings. The new run inherits only
-			// the acknowledgment state and applies the SDK's unacknowledged changes.
+			// the accepted version and applies the SDK's unacknowledged changes.
 			group.AcceptedHeartbeatVersion = previousState.GetAcceptedHeartbeatVersion()
-			group.HeartbeatAckToken = previousState.GetHeartbeatAckToken()
-			group.HeartbeatAckKey = previousState.GetHeartbeatAckKey()
 		}
 		return group, nil
 	}
@@ -74,7 +72,7 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 	}
 	if version := req.GetFrontendRequest().GetVersion().GetCurrentVersion(); version > 0 &&
 		previousState.GetStatus() == workerstatepb.WORKER_GROUP_STATUS_INACTIVE {
-		if replay, ok := heartbeatReplay(previousState, version); ok {
+		if replay, ok := heartbeatReplay(previousState.GetAcceptedHeartbeatVersion(), version); ok {
 			return &workerstatepb.RecordHeartbeatResponse{FrontendResponse: replay}, nil
 		}
 	}

@@ -90,12 +90,8 @@ type WorkerGroupState struct {
 	Status WorkerGroupStatus `protobuf:"varint,2,opt,name=status,proto3,enum=temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus" json:"status,omitempty"`
 	// The latest heartbeat version durably accepted by this group.
 	AcceptedHeartbeatVersion int64 `protobuf:"varint,3,opt,name=accepted_heartbeat_version,json=acceptedHeartbeatVersion,proto3" json:"accepted_heartbeat_version,omitempty"`
-	// The acknowledgment returned for accepted_heartbeat_version.
-	HeartbeatAckToken []byte `protobuf:"bytes,4,opt,name=heartbeat_ack_token,json=heartbeatAckToken,proto3" json:"heartbeat_ack_token,omitempty"`
-	// The group key used to verify acknowledgments from earlier heartbeats.
-	HeartbeatAckKey []byte `protobuf:"bytes,5,opt,name=heartbeat_ack_key,json=heartbeatAckKey,proto3" json:"heartbeat_ack_key,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *WorkerGroupState) Reset() {
@@ -142,30 +138,14 @@ func (x *WorkerGroupState) GetAcceptedHeartbeatVersion() int64 {
 	return 0
 }
 
-func (x *WorkerGroupState) GetHeartbeatAckToken() []byte {
-	if x != nil {
-		return x.HeartbeatAckToken
-	}
-	return nil
-}
-
-func (x *WorkerGroupState) GetHeartbeatAckKey() []byte {
-	if x != nil {
-		return x.HeartbeatAckKey
-	}
-	return nil
-}
-
 var File_temporal_server_chasm_lib_worker_proto_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"7temporal/server/chasm/lib/worker/proto/v1/message.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"\x82\x02\n" +
+	"7temporal/server/chasm/lib/worker/proto/v1/message.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"\xa6\x01\n" +
 	"\x10WorkerGroupState\x12T\n" +
 	"\x06status\x18\x02 \x01(\x0e2<.temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatusR\x06status\x12<\n" +
-	"\x1aaccepted_heartbeat_version\x18\x03 \x01(\x03R\x18acceptedHeartbeatVersion\x12.\n" +
-	"\x13heartbeat_ack_token\x18\x04 \x01(\fR\x11heartbeatAckToken\x12*\n" +
-	"\x11heartbeat_ack_key\x18\x05 \x01(\fR\x0fheartbeatAckKey*z\n" +
+	"\x1aaccepted_heartbeat_version\x18\x03 \x01(\x03R\x18acceptedHeartbeatVersion*z\n" +
 	"\x11WorkerGroupStatus\x12#\n" +
 	"\x1fWORKER_GROUP_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aWORKER_GROUP_STATUS_ACTIVE\x10\x01\x12 \n" +

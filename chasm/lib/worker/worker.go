@@ -3,10 +3,6 @@
 package worker
 
 import (
-	"bytes"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -81,33 +77,23 @@ func (g *WorkerGroup) recordHeartbeat(
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 	heartbeat := req.GetFrontendRequest()
 	version := heartbeat.GetVersion()
-	response := &workflowservice.RecordWorkerHeartbeatResponse{}
 	// Disabling lease tracking with a negative timeout isn't supported yet.
 	if heartbeat.GetHeartbeatTimeout().AsDuration() < 0 {
 		return nil, serviceerror.NewInvalidArgument("negative worker heartbeat timeouts are not supported")
 	}
-	// TODO: Use the heartbeat timeout the SDK requests once overrides are supported.
-	leaseDuration := configFromContext(ctx).MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-
-	currentVersion := version.GetCurrentVersion()
-	if version != nil {
-		if currentVersion <= 0 {
-			return nil, serviceerror.NewInvalidArgument("heartbeat version must be positive")
-		}
-		if replay, ok := heartbeatReplay(g.WorkerGroupState, currentVersion); ok {
-			if replay.GetStatus() == enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED {
-				// A lost response can cause exact retries for longer than the lease.
-				return replay, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration})
-			}
-			return replay, nil
-		}
-		if lastAck := version.GetLastAckToken(); len(lastAck) != 0 && !g.validHeartbeatAckToken(lastAck) {
-			return nil, serviceerror.NewFailedPrecondition("heartbeat acknowledgment does not match this worker group")
-		}
+	if version != nil && version.GetCurrentVersion() <= 0 {
+		return nil, serviceerror.NewInvalidArgument("heartbeat version must be positive")
 	}
 
+	// TODO: Use the heartbeat timeout the SDK requests once overrides are supported.
+	leaseDuration := configFromContext(ctx).MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
 	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration}); err != nil {
 		return nil, err
+	}
+
+	// A retry or an older request renews the lease but doesn't apply its changes again.
+	if replay, ok := heartbeatReplay(g.GetAcceptedHeartbeatVersion(), version.GetCurrentVersion()); ok {
+		return replay, nil
 	}
 
 	// Check every worker's bindings before applying any, so that a bad binding rejects the whole request.
@@ -131,52 +117,34 @@ func (g *WorkerGroup) recordHeartbeat(
 		}
 	}
 
-	if version != nil {
-		// The report is cumulative from the SDK's last ACK, which may lag the server's version.
-		if len(g.GetHeartbeatAckKey()) == 0 {
-			g.HeartbeatAckKey = []byte(rand.Text())
-		}
-		g.AcceptedHeartbeatVersion = currentVersion
-		g.HeartbeatAckToken = heartbeatAckToken(g.GetHeartbeatAckKey(), currentVersion)
-		response.Status = enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED
-		response.AckToken = bytes.Clone(g.GetHeartbeatAckToken())
+	if version == nil {
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 	}
-
-	return response, nil
+	// The report is cumulative from the SDK's last ACK, which may lag the server's version.
+	g.AcceptedHeartbeatVersion = version.GetCurrentVersion()
+	return acceptedHeartbeat(version.GetCurrentVersion()), nil
 }
 
-func heartbeatReplay(state *workerstatepb.WorkerGroupState, version int64) (*workflowservice.RecordWorkerHeartbeatResponse, bool) {
+// heartbeatReplay returns the response to a version the group already accepted: the same acknowledgment for an
+// exact retry, and an empty response for an older request.
+func heartbeatReplay(acceptedVersion, version int64) (*workflowservice.RecordWorkerHeartbeatResponse, bool) {
 	switch {
-	case version < state.GetAcceptedHeartbeatVersion():
-		// Stale requests succeed without an ACK because the stored token belongs to a newer request.
-		return &workflowservice.RecordWorkerHeartbeatResponse{}, true
-	case version == state.GetAcceptedHeartbeatVersion():
-		if len(state.GetHeartbeatAckToken()) == 0 {
-			return &workflowservice.RecordWorkerHeartbeatResponse{}, true
-		}
-		return &workflowservice.RecordWorkerHeartbeatResponse{
-			Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
-			AckToken: bytes.Clone(state.GetHeartbeatAckToken()),
-		}, true
-	default:
+	case version <= 0 || version > acceptedVersion:
 		return nil, false
+	case version == acceptedVersion:
+		return acceptedHeartbeat(version), true
+	default:
+		// Stale requests succeed without an ACK because a newer request was acknowledged.
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, true
 	}
 }
 
-func (g *WorkerGroup) validHeartbeatAckToken(token []byte) bool {
-	if len(g.GetHeartbeatAckKey()) == 0 || len(token) != 8+sha256.Size {
-		return false
+// acceptedHeartbeat acknowledges version. The token is opaque to the SDK, so it's just the version.
+func acceptedHeartbeat(version int64) *workflowservice.RecordWorkerHeartbeatResponse {
+	return &workflowservice.RecordWorkerHeartbeatResponse{
+		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
+		AckToken: binary.BigEndian.AppendUint64(nil, uint64(version)),
 	}
-	version := int64(binary.BigEndian.Uint64(token))
-	return version > 0 && version <= g.GetAcceptedHeartbeatVersion() &&
-		hmac.Equal(token, heartbeatAckToken(g.GetHeartbeatAckKey(), version))
-}
-
-func heartbeatAckToken(key []byte, version int64) []byte {
-	token := binary.BigEndian.AppendUint64(nil, uint64(version))
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write(token)
-	return mac.Sum(token)
 }
 
 // activityBindingMutation turns one worker's reported bindings into a mutation. The bindings are applied

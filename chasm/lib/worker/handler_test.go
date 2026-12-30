@@ -139,13 +139,13 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	}
 	require.Equal(t, []string{"a"}, readBindings())
 
-	// The exact retry renewed the lease. A stale version received afterwards must not extend it.
+	// Every request renews the lease, including the exact retry and the stale version, which came last.
 	old := readHeartbeatGroup(ctx, t, groupKey)
 	timeSource.Update(deadline)
 	_, err := engine.FirePureTasks(ref, timeSource.Now())
 	require.NoError(t, err)
 	require.Equal(t, chasm.LifecycleStateRunning, readHeartbeatGroup(ctx, t, groupKey).state)
-	timeSource.Advance(30 * time.Second)
+	timeSource.Advance(35 * time.Second)
 	_, err = engine.FirePureTasks(ref, timeSource.Now())
 	require.NoError(t, err)
 	require.Equal(t, chasm.LifecycleStateCompleted, readHeartbeatGroup(ctx, t, groupKey).state)
@@ -154,8 +154,8 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	protorequire.ProtoEqual(t, third, send(3, first.GetAckToken(), addB, removeB, removeA, addA))
 	require.Same(t, old.component, readHeartbeatGroup(ctx, t, groupKey).component)
 
-	// The replacement accepts a previously issued ACK. Its first response is lost, so
-	// the SDK retries the exact report with the same acknowledgment from the expired run.
+	// The replacement accepts the ACK from the expired run. Its first response is lost, so
+	// the SDK retries the exact report.
 	replacement := send(4, third.GetAckToken(), addB)
 	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, replacement.GetStatus())
 	protorequire.ProtoEqual(t, replacement, send(4, third.GetAckToken(), addB))
