@@ -244,6 +244,20 @@ func (c *priBacklogManagerImpl) signalReaders(resp createTasksResponse) {
 	}
 }
 
+// rereadAfterWriteError makes the readers of the subqueues in a failed write read from persistence again.
+// CreateTasks advances the max read level even on an error, since the write may have succeeded anyway. Without a read,
+// the reader stays behind that level, and the queue never counts as drained, until another write succeeds. Tasks can't be
+// added to the readers directly, as signalReaders does, since they may not be in persistence.
+func (c *priBacklogManagerImpl) rereadAfterWriteError(resp createTasksResponse) {
+	c.subqueueLock.Lock()
+	subqueues := slices.Clone(c.subqueues)
+	c.subqueueLock.Unlock()
+
+	for subqueue := range resp.bySubqueue {
+		subqueues[subqueue].SignalTaskLoading()
+	}
+}
+
 func (c *priBacklogManagerImpl) addSpooledTask(task *internalTask) error {
 	return c.pqMgr.AddSpooledTask(task)
 }
