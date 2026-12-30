@@ -138,20 +138,15 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelLocalExec
 	}
 	// The attempt has not been materialized yet. Record only the request; a terminal
 	// outcome or handoff later in the completion tells us whether the Activity stopped.
-	event, _, err := handler.addActivityCancelRequested(scheduledID)
-	return event, err
-}
-
-func (handler *workflowTaskCompletedHandler) addActivityCancelRequested(
-	scheduledID int64,
-) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error) {
-	event, ai, err := handler.mutableState.AddActivityTaskCancelRequestedEvent(
-		handler.workflowTaskCompletedID, scheduledID, handler.identity,
+	event, _, err := handler.mutableState.AddActivityTaskCancelRequestedEvent(
+		handler.workflowTaskCompletedID,
+		scheduledID,
+		handler.identity,
 	)
 	if err != nil {
-		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, err)
+		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, err)
 	}
-	return event, ai, nil
+	return event, nil
 }
 
 func (handler *workflowTaskCompletedHandler) pendingLocalExecutionActivity(id string) (*persistencespb.ActivityInfo, error) {
@@ -345,18 +340,27 @@ func (handler *workflowTaskCompletedHandler) handleCommandFireLocalExecutionTime
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandStartLocalExecutionTimer(
-	ctx context.Context,
 	attr *commandpb.LocalExecutionTimerStartedCommandAttributes,
 ) (*historypb.HistoryEvent, error) {
 	eventTime, valid := handler.localExecution.offsetTime(attr.GetStartTimeOffset())
 	if !valid {
 		return nil, handler.badLocalExecution(invalidLocalExecutionCommandTime)
 	}
-	event, err := handler.handleCommandStartTimer(ctx, attr.GetTimer(), eventTime)
+	timer := attr.GetTimer()
+	err := handler.validateCommandAttr(func() (enumspb.WorkflowTaskFailedCause, error) {
+		return handler.attrValidator.ValidateTimerScheduleAttributes(timer)
+	})
 	if err != nil || handler.stopProcessing {
 		return nil, err
 	}
-	handler.localExecution.timers[attr.GetTimer().GetTimerId()] = event.GetEventId()
+
+	event, _, err := handler.mutableState.AddLocalExecutionTimerStartedEvent(
+		handler.workflowTaskCompletedID, timer, eventTime,
+	)
+	if err != nil {
+		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_START_TIMER_DUPLICATE_ID, err)
+	}
+	handler.localExecution.timers[timer.GetTimerId()] = event.GetEventId()
 	return event, nil
 }
 
