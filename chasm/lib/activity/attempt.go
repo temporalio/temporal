@@ -446,14 +446,3 @@ func createHeartbeatTimeoutFailure() *failurepb.Failure {
 		},
 	}
 }
-
-// workerLeaseExpiredMessage is the message of the failure recorded for an attempt whose worker stopped heartbeating.
-const workerLeaseExpiredMessage = "standalone activity attempt timed out: worker stopped sending worker heartbeats"
-
-// createWorkerLeaseExpiredFailure returns a heartbeat timeout failure whose message says that the worker stopped
-// heartbeating, since the activity may not have a heartbeat timeout of its own.
-func createWorkerLeaseExpiredFailure() *failurepb.Failure {
-	failure := createHeartbeatTimeoutFailure()
-	failure.Message = workerLeaseExpiredMessage
-	return failure
-}
