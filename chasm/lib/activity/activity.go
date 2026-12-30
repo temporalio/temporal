@@ -26,7 +26,6 @@ import (
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/consts"
 	"google.golang.org/protobuf/types/known/anypb"
-	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -403,7 +402,7 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 					TaskQueue:              a.GetTaskQueue(),
 					ScheduleToCloseTimeout: a.GetScheduleToCloseTimeout(),
 					ScheduleToStartTimeout: a.GetScheduleToStartTimeout(),
-					StartToCloseTimeout:    a.workerStartToCloseTimeout(),
+					StartToCloseTimeout:    a.GetStartToCloseTimeout(),
 					HeartbeatTimeout:       a.GetHeartbeatTimeout(),
 				},
 			},
@@ -415,18 +414,6 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	}
 
 	return response, nil
-}
-
-// workerStartToCloseTimeout returns the start-to-close timeout to send to a worker. With handoff
-// options, an unset timeout stays disabled on the server. The Go SDK treats a zero start-to-close
-// timeout as an immediate deadline, so use schedule-to-close as a fallback when it is set. The SDK
-// still caps the attempt deadline at the Activity's absolute schedule-to-close deadline.
-func (a *Activity) workerStartToCloseTimeout() *durationpb.Duration {
-	if a.GetStartToCloseTimeout().AsDuration() <= 0 && a.GetScheduleToCloseTimeout().AsDuration() > 0 {
-		return a.GetScheduleToCloseTimeout()
-	}
-
-	return a.GetStartToCloseTimeout()
 }
 
 // OnActivityClosed applies the close mutation and schedules standalone completion callbacks.
