@@ -734,6 +734,9 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessActivityTimeout_RetryPoli
 	s.True(ok)
 	s.Equal(scheduledEvent.GetEventId(), activityInfo.ScheduledEventId)
 	s.Equal(common.EmptyEventID, activityInfo.StartedEventId)
+	// UpdateActivityOptions recalculates backoff from the last attempt's completion time.
+	s.Equal(s.timeSource.Now().UTC(), activityInfo.GetLastAttemptCompleteTime().AsTime())
+	s.True(workflow.GetNextScheduledTime(activityInfo).After(s.timeSource.Now()))
 	// only a schedule to start timer will be created, apart from the retry timer
 	s.Equal(int32(workflow.TimerTaskStatusCreatedScheduleToStart), activityInfo.TimerTaskStatus)
 }
@@ -2888,6 +2891,9 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessSingleActivityTimeoutTask
 					})
 				}
 				retryCall.Return(tc.retryState, tc.retryError)
+				if tc.retryState == enumspb.RETRY_STATE_IN_PROGRESS {
+					ms.EXPECT().RecordLastActivityCompleteTime(tc.ai)
+				}
 				ms.EXPECT().GetWorkflowType().Return(&commonpb.WorkflowType{Name: "test-workflow-type"}).AnyTimes()
 			}
 
