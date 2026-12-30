@@ -239,3 +239,38 @@ func newLocalLimiterTestReadiness(t *testing.T) (*Readiness, *clock.EventTimeSou
 	t.Cleanup(r.Stop)
 	return r, ts
 }
+
+// Timers and Since advance independently of adjustments to the wall clock.
+type steppedWallClock struct {
+	*clock.EventTimeSource
+	offset time.Duration
+}
+
+func (ts *steppedWallClock) Now() time.Time {
+	return ts.EventTimeSource.Now().Add(ts.offset).UTC()
+}
+
+func TestLocalLimiterWakesAfterWallClockStep(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ts := &steppedWallClock{EventTimeSource: clock.NewEventTimeSource().Update(time.Unix(100, 0))}
+		ts.UseAsyncTimers(true)
+		r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+		t.Cleanup(r.Stop)
+		lim := r.getLocalLimiter(localLimiterTestNamespace, "key")
+		defer lim.unpin()
+		params := simplelimiter.MakeParams(1, 0)
+		ready := make(chan struct{}, 1)
+		cb := &testCallback{onReady: func() { ready <- struct{}{} }}
+		require.NoError(t, lim.check(params, cb, 0))
+		require.ErrorIs(t, lim.check(params, cb, 0), ErrLocalLimiterBlocked)
+		synctest.Wait()
+
+		ts.offset = -time.Minute
+		ts.Advance(time.Second)
+		synctest.Wait()
+		require.Len(t, ready, 1)
+		require.True(t, lim.droppableLocked(r.gcParameters()))
+		require.NoError(t, lim.check(params, cb, 0))
+	})
+}

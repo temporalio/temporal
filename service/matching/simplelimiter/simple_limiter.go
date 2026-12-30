@@ -3,11 +3,23 @@ package simplelimiter
 import (
 	"math"
 	"time"
+
+	"go.temporal.io/server/common/clock"
 )
 
+// Keep the monotonic reading. RealTimeSource.Now converts to UTC, which strips it.
+var origin = time.Now()
+
+// Now returns nanoseconds for use with Ready. Measure elapsed time with Since so a
+// wall-clock step doesn't move a deadline. The fixed offset keeps zero Ready in
+// the past (a full initial burst) and preserves event clocks' Unix timestamps.
+func Now(ts clock.TimeSource) int64 {
+	return origin.UnixNano() + ts.Since(origin).Nanoseconds()
+}
+
 // Ready and Params implement a "GCRA" limiter.
-// A Ready is "ready" if its value is <= now (as unix nanos).
-type Ready int64 // ready time as unix nanos
+// A Ready is "ready" if its value is <= Now(ts).
+type Ready int64
 
 type Params struct {
 	Interval time.Duration // ideal task spacing interval, or 0 for no limit (infinite), or -1 for zero limit
@@ -17,9 +29,9 @@ type Params struct {
 // MaxBurst is the maximum supported burst duration. MakeParams clips the burst duration to this.
 const MaxBurst = time.Minute
 
-// never is a value of Ready (timestamp in unix nanos) that will never happen, but that won't
+// never is a value of Ready that will never happen, but that won't
 // overflow when we do math with it (unlike math.MaxInt64).
-const never = Ready(7 << 60) // this is in the year 2225
+const never = Ready(7 << 60)
 
 // NoLimit returns Params that correspond to an unlimited rate limiter.
 func NoLimit() Params {

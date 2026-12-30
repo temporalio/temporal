@@ -38,12 +38,12 @@ func TestCleanupWorkerCollectsAfterIdleInterval(t *testing.T) {
 
 func TestCleanupBatchCursor(t *testing.T) {
 	t.Parallel()
-	r, ts := newTestReadiness(t, nil)
+	r, _ := newTestReadiness(t, nil)
 	var limiters []*localLimiterState
 	for i := range 600 {
 		lim := r.getLocalLimiter(namespace.ID("ns"), fmt.Sprint(i))
 		lim.params = simplelimiter.MakeParams(1, 0)
-		lim.lim = simplelimiter.Ready(ts.Now().Add(time.Hour).UnixNano())
+		lim.lim = simplelimiter.Ready(lim.now() + time.Hour.Nanoseconds())
 		lim.unpin()
 		limiters = append(limiters, lim)
 	}
@@ -67,7 +67,7 @@ func TestCleanupAllocationCredits(t *testing.T) {
 	for i := range 300 {
 		lim := r.getLocalLimiter(namespace.ID("ns"), fmt.Sprint(i))
 		lim.params = simplelimiter.MakeParams(1, 0)
-		lim.lim = simplelimiter.Ready(ts.Now().Add(time.Hour).UnixNano())
+		lim.lim = simplelimiter.Ready(lim.now() + time.Hour.Nanoseconds())
 		lim.unpin()
 	}
 	require.Equal(t, defaultCleanupOptions.BusyInterval, r.cleanupPass(&state))

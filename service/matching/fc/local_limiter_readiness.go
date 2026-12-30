@@ -51,7 +51,7 @@ func (rs *readinessShard) getLocalLimiter(nsID namespace.ID, key string) *localL
 }
 
 func (lls *localLimiterState) now() int64 {
-	return lls.rs.r.timeSource.Now().UnixNano()
+	return simplelimiter.Now(lls.rs.r.timeSource)
 }
 
 func (lls *localLimiterState) check(config simplelimiter.Params, cb ReadinessCallback, pri wakePriority) error {
@@ -128,7 +128,7 @@ func (lls *localLimiterState) droppableLocked(params gcParameters) bool {
 	// that it's in now. That's trivially true if it's completely blocked (Never) or has no
 	// limit (!Limited). For a positive non-infinite limit, it would be initialized with a full
 	// burst allowed, so return true if a full burst would be allowed right now.
-	return lls.params.Never() || !lls.params.Limited() || lls.lim.Delay(params.now.UnixNano()) <= -lls.params.Burst
+	return lls.params.Never() || !lls.params.Limited() || lls.lim.Delay(params.limiterNow) <= -lls.params.Burst
 }
 
 func (lls *localLimiterState) unpin() {

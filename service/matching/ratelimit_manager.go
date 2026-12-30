@@ -280,7 +280,7 @@ func (r *rateLimitManager) updateSimpleRateLimitWithBurstLocked(burstDuration ti
 
 	// Clip to handle the case where we have increased from a zero or very low limit and had
 	// ready times in the far future.
-	now := r.timeSource.Now().UnixNano()
+	now := simplelimiter.Now(r.timeSource)
 	r.wholeQueueReady = r.wholeQueueReady.Clip(r.wholeQueueLimit, now, maxTokens)
 }
 
@@ -302,7 +302,7 @@ func (r *rateLimitManager) updatePerKeySimpleRateLimitWithBurstLocked(burstDurat
 	// Clip to handle the case where we have increased from a zero or very low limit and had
 	// ready times in the far future.
 	var updates map[string]simplelimiter.Ready
-	now := r.timeSource.Now().UnixNano()
+	now := simplelimiter.Now(r.timeSource)
 	it := r.perKeyReady.Iterator()
 	for it.HasNext() {
 		e := it.Next()
@@ -383,12 +383,11 @@ func (r *rateLimitManager) grantTokens(
 	priority *commonpb.Priority,
 	requested int32,
 ) int32 {
-	now := r.timeSource.Now()
+	nowNanos := simplelimiter.Now(r.timeSource)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	nowNanos := now.UnixNano()
 	granted := min(requested, r.wholeQueueReady.Available(r.wholeQueueLimit, nowNanos))
 	if r.perKeyLimit.Limited() {
 		key := priority.GetFairnessKey()

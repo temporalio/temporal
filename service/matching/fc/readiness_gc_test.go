@@ -348,7 +348,7 @@ func TestLocalLimiterDroppableFullBurst(t *testing.T) {
 	}
 	lim.unpin()
 	ts.Advance(time.Second)
-	require.Zero(t, lim.lim.Delay(ts.Now().UnixNano()))
+	require.Zero(t, lim.lim.Delay(lim.now()))
 	require.False(t, lim.droppableLocked(r.gcParameters()))
 	ts.Advance(2*time.Second - time.Nanosecond)
 	require.False(t, lim.droppableLocked(r.gcParameters()))
