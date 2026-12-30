@@ -43,6 +43,16 @@ func (s *scopeSuite) TestMatcherEqual() {
 	s.True(failpoint.AnyScope.Equal(failpoint.AnyScope.And(failpoint.AnyScope)))
 }
 
+func (s *scopeSuite) TestLastExplicitValueWins() {
+	registry := failpoint.NewRegistry()
+	registry.Set(failpoint.New(testSwitch).On(), tenant.Matches("last"))
+	registry.Set(failpoint.New(testSwitch), tenant.Matches("first"))
+	explicit := failpoint.Scope{tenant.Is("first"), tenant.Is("last")}
+	ctx := s.Context()
+	s.True(testSwitch.Trip(ctx, registry, explicit...))
+	s.True(testSwitch.Trip(failpoint.WithScope(ctx, region.Is("eu")), registry, explicit...))
+}
+
 func (s *scopeSuite) TestDimensionValuesAreComparedAsStrings() {
 	tenant := failpoint.NewDimension("scope.tenant")
 	registry := failpoint.NewRegistry()
@@ -70,7 +80,7 @@ func (s *scopeSuite) TestDimensionValuesAreComparedAsStrings() {
 		},
 	} {
 		s.Run(tc.name, func(s *scopeSuite) {
-			s.Equal(tc.want, testSwitch.Trip(registry, tc.value))
+			s.Equal(tc.want, testSwitch.Trip(s.Context(), registry, tc.value))
 		})
 	}
 }

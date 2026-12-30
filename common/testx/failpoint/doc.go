@@ -5,13 +5,27 @@
 // overhead). Tests create a registry, pass it to the code under test, and configure which failpoints
 // should fire.
 //
+// Declare key, wrapper, and error names in lowercase, using dot-separated segments of letters,
+// digits, and underscores. Follow the area.component.snake_case convention.
+//
+// # Registry selection
+//
+// Pass a registry directly to execute against it. Pass nil to disable failpoints.
+//
+// To select registries per call, attach them to the context with [WithRegistry] and pass [FromCtx]
+// as the registry to [FaultKey.Fail], [FaultKey.Execute], [ValueKey.Execute], or [Switch.Trip].
+// Execution checks configured registries in attachment order and stops at the first injected
+// outcome or an error from an interrupted wait. A switch stops at the first registry where a
+// failpoint applies or a rule matches, even when the switch stays off. With no attached registries,
+// execution injects nothing.
+//
 // # Injecting an error
 //
 // Start by declaring a [FaultKey] at package level next to the code that uses it, then check it
 // behind a nil guard:
 //
 //	var BeforeLoad = failpoint.NewFaultKey(
-//		"billing.beforeLoad",
+//		"billing.before_load",
 //		"Fires before Load reads from storage.",
 //	)
 //
@@ -43,24 +57,25 @@
 //
 // Beyond returning a fixed error, a fault key can control timing or run custom logic.
 //
-// Use [Failpoint.Block] to pause an execution at a precise point—useful for testing races and
-// in-flight state—then release it with [Failpoint.Disable]:
+// Use [Failpoint.Block] to hold an execution at a precise point, which is useful for testing races and
+// in-flight state. A test waits until one is held, then lets it go on with [Gate.UnblockOne], or lets all of
+// them go on with [Failpoint.Disable]:
 //
 //	fp := failpointtest.Inject(t, registry, BeforeLoad)
-//	waitBlocked := fp.Block()
+//	gate := fp.Block()
 //
 //	go svc.Load(ctx, "acct-1")
-//	require.NoError(t, waitBlocked(ctx)) // Load is now paused at BeforeLoad
+//	require.NoError(t, gate.WaitBlocked(ctx)) // Load is now paused at BeforeLoad
 //
 //	// Inspect in-flight state or trigger a concurrent operation here.
 //
-//	fp.Disable() // release the blocked call
+//	gate.UnblockOne(nil) // Load carries on
 //
 // Use [Failpoint.Pause] to inject a fixed delay on each execution:
 //
 //	failpointtest.Inject(t, registry, BeforeLoad).Pause(200 * time.Millisecond)
 //
-// Disabling or reconfiguring a failpoint releases any executions currently held by Block or Pause.
+// Disabling or reconfiguring a failpoint releases any executions that a Block or a Pause holds.
 //
 // For conditional behavior, pass an argument from the call site with [FaultKey.FailWith] and handle
 // it in the test with [Failpoint.CallWith] (or [Failpoint.Call] when no argument is needed):
@@ -80,18 +95,42 @@
 //		return nil
 //	})
 //
+// Fail returns nil both when no failpoint fired and when one injected a nil error, as Return(nil) and a
+// callback that returns nil do. A call site that replaces its own work with whatever a failpoint injects must
+// tell the two apart, and uses [FaultKey.Execute], which also reports whether anything was injected:
+//
+//	if err, injected := BeforeLoad.Execute(ctx, s.failpoints); injected {
+//		return nil, err
+//	}
+//
+// # Injecting a value
+//
+// When the code under test computes something other than an error, declare a [ValueKey] of its type with
+// [NewValueKey]. The call site uses [ValueKey.Execute], which returns the injected value and whether
+// one was injected, and a test injects it with [Failpoint.Return] or [Failpoint.Call], and holds the
+// execution with any other action:
+//
+//	var OpenFile = failpoint.NewValueKey[OpenResult]("store.open", "The file that Store.Open returns.")
+//
+//	// Production code:
+//	if injected, ok := OpenFile.Execute(ctx, s.failpoints); ok {
+//		return injected.File, injected.Err
+//	}
+//
+// A value key exists in the process only. Remote control and rules cannot name its type.
+//
 // # Taking an alternate branch
 //
 // When a test only needs to toggle a branch (such as bypassing a cache), declare a [Switch] instead
 // of a fault key:
 //
 //	var SkipCache = failpoint.NewSwitch(
-//		"billing.skipCache",
+//		"billing.skip_cache",
 //		"Fires before Load checks the cache, forcing an uncached read.",
 //	)
 //
 //	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
-//		if s.failpoints != nil && SkipCache.Trip(s.failpoints) {
+//		if s.failpoints != nil && SkipCache.Trip(ctx, s.failpoints) {
 //			return s.loadUncached(ctx, id)
 //		}
 //		// ...
@@ -109,7 +148,7 @@
 // To inject faults either before a call (skipping it) or after it (replacing its result), declare a
 // [Wrapper] instead of two separate fault keys:
 //
-//	var StoreGet = failpoint.NewWrapper("billing.storeGet", "store.Get")
+//	var StoreGet = failpoint.NewWrapper("billing.store_get", "store.Get")
 //
 //	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
 //		return StoreGet.Wrap(ctx, s.failpoints, id, func() (*Account, error) {
@@ -181,12 +220,12 @@
 //
 //	seed: 42
 //	rules:
-//	  - key: billing.beforeLoad
+//	  - key: billing.before_load
 //	    activationProbability: 1
 //	    fireProbability: 0.2
 //	    scope: {tenant: acme}
 //	    errors: {billing.busy: 3, billing.timeout: 1}
-//	  - key: billing.storeGet.after
+//	  - key: billing.store_get.after
 //	    activationProbability: 0.5
 //	    fireProbability: 0.1
 //	    delay: {min: 50ms, max: 2s}

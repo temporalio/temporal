@@ -26,11 +26,13 @@ var (
 // StreamServerInterceptor fires the failpoints of the messages that a handler sends and receives on a
 // server stream. scope returns the scope of one message of the method, or nil. It is nil-safe: a nil
 // registry has no failpoints, so the interceptor is nil and the stream is untouched.
+// failpoint.FromCtx also returns a nil interceptor. Wrappers need a concrete registry, and
+// failpointlint reports FromCtx.
 func StreamServerInterceptor(
 	registry *failpoint.Registry,
 	scope func(method string, message any) failpoint.Scope,
 ) grpc.StreamServerInterceptor {
-	if registry == nil {
+	if registry == nil || registry == failpoint.FromCtx {
 		return nil
 	}
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
@@ -76,14 +78,13 @@ func (s *faultStream) SendMsg(message any) error {
 	if !s.registry.Configured() {
 		return s.ServerStream.SendMsg(message)
 	}
-	// Like a wrapper, the after key fires only for a failpoint that addressed it when the send started.
-	afterAddressed := StreamSend.After().HasCandidates(s.registry)
 	scope := s.scopeOf(message)
 	if fault := StreamSend.Before().FailWith(s.ctx, s.registry, message, scope...); fault != nil {
 		return fault
 	}
 	err := s.ServerStream.SendMsg(message)
-	if !afterAddressed {
+	// The after key uses the failpoints and rules installed when the send returns.
+	if !StreamSend.After().HasCandidates(s.registry) {
 		return err
 	}
 	// The message is the caller's own, and gRPC may still read it, so a callback must not change it.

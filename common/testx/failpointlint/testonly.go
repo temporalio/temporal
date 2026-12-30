@@ -6,31 +6,65 @@ import (
 	"go/types"
 )
 
-// testOnlyPaths are the packages whose Get and Call compile to nothing without the test_dep build
-// tag. The server's testhooks package forwards to the first.
+const (
+	testOnlyFailpointPath = failpointPath + "/testonlyfailpoint"
+	legacyTestHooksPath   = "go.temporal.io/server/common/testing/testhooks"
+)
+
+// testOnlyPaths are the packages with calls that compile to nothing without the test_dep build
+// tag. This includes the server's legacy testhooks package.
 var testOnlyPaths = map[string]bool{
-	failpointPath + "/testonlyfailpoint":             true,
-	"go.temporal.io/server/common/testing/testhooks": true,
+	testOnlyFailpointPath: true,
+	legacyTestHooksPath:   true,
 }
 
-var testOnlyFuncs = map[string]bool{"Get": true, "Call": true}
+var legacyTestOnlyFuncs = map[string]bool{"Get": true, "CallLegacy": true}
 
-// checkTestOnlyArgs reports an argument of a test-only failpoint call that does work. Without
-// test_dep the call is empty and the compiler removes it, but only an argument that is a plain
-// expression goes with it. A call in `if Enabled { ... }` is exempt, because the block goes.
+var testOnlyFuncs = map[string]bool{"Call": true, "CallLegacy": true}
+
+var testOnlyMethods = map[string]bool{
+	"Fail": true, "FailWith": true,
+	"Execute": true, "ExecuteWith": true,
+	"Trip": true,
+}
+
+// checkTestOnlyArgs reports a receiver or argument of a test-only failpoint call that does work.
+// Without test_dep, the compiler removes checked calls along with plain expressions.
+// An Enabled guard also prevents evaluation of the receiver and arguments.
 func (c *checker) checkTestOnlyArgs(call *ast.CallExpr) {
 	fn := c.calledFunc(call)
-	if fn == nil || fn.Pkg() == nil || !testOnlyPaths[fn.Pkg().Path()] || !testOnlyFuncs[fn.Name()] {
+	if fn == nil || fn.Pkg() == nil || !testOnlyPaths[fn.Pkg().Path()] {
 		return
 	}
-	if fn.Type().(*types.Signature).Recv() != nil || c.inEnabledGuard() {
+	path := fn.Pkg().Path()
+	checked := path == testOnlyFailpointPath && testOnlyFuncs[fn.Name()] ||
+		path == legacyTestHooksPath && legacyTestOnlyFuncs[fn.Name()]
+	if fn.Type().(*types.Signature).Recv() != nil {
+		checked = path == testOnlyFailpointPath && testOnlyMethods[fn.Name()]
+	}
+	if !checked || c.inEnabledGuard() {
 		return
 	}
-	for _, arg := range call.Args {
-		if !c.plain(arg) {
-			c.pass.ReportRangef(arg, "argument of %s runs even when test hooks are off. "+
-				"Use an identifier, a field, a getter or a constant, so the call compiles away without test_dep", fn.Name())
+	var selection *types.Selection
+	if sel, ok := callTarget(call.Fun).(*ast.SelectorExpr); ok {
+		selection = c.pass.TypesInfo.Selections[sel]
+		if selection != nil && selection.Kind() == types.MethodVal && (selection.Indirect() || !c.plain(sel.X)) {
+			c.pass.ReportRangef(sel.X, "receiver of %s runs even without the test_dep build tag. Guard the call with Enabled", fn.Name())
 		}
+	}
+	for i, arg := range call.Args {
+		indirectReceiver := i == 0 && selection != nil && selection.Kind() == types.MethodExpr && selection.Indirect()
+		if !indirectReceiver && c.plain(arg) {
+			continue
+		}
+		if argCall, ok := ast.Unparen(arg).(*ast.CallExpr); ok {
+			// context.Background returns a constant empty context.
+			if fn := c.calledFunc(argCall); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "context" && fn.Name() == "Background" {
+				continue
+			}
+		}
+		c.pass.ReportRangef(arg, "argument of %s runs even without the test_dep build tag. "+
+			"Use a plain expression or guard the call with Enabled", fn.Name())
 	}
 }
 
@@ -62,8 +96,8 @@ func callTarget(expr ast.Expr) ast.Expr {
 }
 
 // plain reports whether evaluating e does no work that the compiler could not remove: a constant,
-// a variable, a field, a getter (a method of a concrete type without arguments, which inlines to a
-// field load), a conversion of one of these, or the address or negation of one.
+// a variable, a field read without pointer indirection, a scope value constructed from plain
+// expressions, a conversion without a length check, or the address or negation of a plain expression.
 func (c *checker) plain(e ast.Expr) bool {
 	if tv, ok := c.pass.TypesInfo.Types[e]; ok && tv.Value != nil {
 		return true
@@ -72,46 +106,98 @@ func (c *checker) plain(e ast.Expr) bool {
 	case *ast.Ident, *ast.BasicLit:
 		return true
 	case *ast.SelectorExpr:
-		if sel := c.pass.TypesInfo.Selections[e]; sel != nil && sel.Kind() != types.FieldVal {
+		if sel := c.pass.TypesInfo.Selections[e]; sel != nil && (sel.Kind() != types.FieldVal || sel.Indirect()) {
 			return false
 		}
-		return c.plain(e.X)
-	case *ast.StarExpr:
 		return c.plain(e.X)
 	case *ast.UnaryExpr:
 		return e.Op != token.ARROW && c.plain(e.X)
 	case *ast.CallExpr:
 		if tv, ok := c.pass.TypesInfo.Types[e.Fun]; ok && tv.IsType() {
-			return len(e.Args) == 1 && c.plain(e.Args[0])
+			return len(e.Args) == 1 && c.plain(e.Args[0]) &&
+				!conversionChecksLength(c.pass.TypesInfo.TypeOf(e.Args[0]), tv.Type)
 		}
-		return c.getter(e)
+		return c.plainScopeValue(e)
 	default:
 		return false
 	}
 }
 
-// getter reports whether call is a method call on a plain receiver of a concrete type, without
-// arguments. An interface method is a dynamic call that does not inline.
-func (c *checker) getter(call *ast.CallExpr) bool {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || len(call.Args) != 0 {
+// conversionChecksLength reports whether a slice may be converted to a nonempty array or
+// a pointer to one.
+func conversionChecksLength(src, dst types.Type) bool {
+	return mayHaveUnderlyingType(src, func(t types.Type) bool {
+		_, ok := t.(*types.Slice)
+		return ok
+	}) && mayHaveUnderlyingType(dst, func(t types.Type) bool {
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem().Underlying()
+		}
+		arr, ok := t.(*types.Array)
+		return ok && arr.Len() > 0
+	})
+}
+
+// mayHaveUnderlyingType checks concrete types directly and uses the constraint for type parameters.
+func mayHaveUnderlyingType(t types.Type, matches func(types.Type) bool) bool {
+	if p, ok := types.Unalias(t).(*types.TypeParam); ok {
+		return constraintAllowsUnderlyingType(p.Constraint(), matches)
+	}
+	return matches(t.Underlying())
+}
+
+func constraintAllowsUnderlyingType(t types.Type, matches func(types.Type) bool) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		// Every embedded constraint must allow the type.
+		for embedded := range u.EmbeddedTypes() {
+			if !constraintAllowsUnderlyingType(embedded, matches) {
+				return false
+			}
+		}
+		return true
+	case *types.Union:
+		for term := range u.Terms() {
+			if constraintAllowsUnderlyingType(term.Type(), matches) {
+				return true
+			}
+		}
+		return false
+	default:
+		return matches(u)
+	}
+}
+
+// plainScopeValue recognizes Dimension.Is, which only constructs a ScopeValue from its receiver and argument.
+func (c *checker) plainScopeValue(call *ast.CallExpr) bool {
+	sel, ok := callTarget(call.Fun).(*ast.SelectorExpr)
+	if !ok || len(call.Args) != 1 || sel.Sel.Name != "Is" {
 		return false
 	}
 	s := c.pass.TypesInfo.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal || types.IsInterface(s.Recv()) {
+	if s == nil || s.Kind() != types.MethodVal || s.Indirect() {
 		return false
 	}
-	return c.plain(sel.X)
+	recv, ok := types.Unalias(s.Obj().Type().(*types.Signature).Recv().Type()).(*types.Named)
+	return ok && recv.Obj().Name() == "Dimension" && recv.Obj().Pkg() != nil &&
+		recv.Obj().Pkg().Path() == failpointPath && c.plain(sel.X) && c.plain(call.Args[0])
 }
 
-// inEnabledGuard reports whether the call, the innermost node on the stack, is in the body of an
-// if statement whose condition includes the Enabled constant of a test-only package. The compiler
-// removes such a block without test_dep, so its arguments may do work.
+// inEnabledGuard reports whether evaluating the call requires the Enabled constant of a test-only
+// package to be true. Without test_dep, the compiler removes the guarded code.
 func (c *checker) inEnabledGuard() bool {
 	for k := len(c.stack) - 2; k >= 0; k-- {
-		ifs, ok := c.stack[k].(*ast.IfStmt)
-		if ok && c.stack[k+1] == ast.Node(ifs.Body) && c.enabledCond(ifs.Cond) {
-			return true
+		child := c.stack[k+1]
+		switch n := c.stack[k].(type) {
+		case *ast.IfStmt:
+			if child == n.Body && c.enabledCond(n.Cond) {
+				return true
+			}
+		case *ast.BinaryExpr:
+			if child == n.Y && n.Op == token.LAND && c.enabledCond(n.X) {
+				return true
+			}
+		default:
 		}
 	}
 	return false
