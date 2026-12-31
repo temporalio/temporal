@@ -7950,18 +7950,21 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	}
 
 	var durableErr error
+	var durableResponse *workflowservice.RecordWorkerHeartbeatResponse
 	var wg sync.WaitGroup
 	if wh.config.EnableDurableWorkerHeartbeats(namespaceName.String()) {
 		// Renew the durable lease even if the in-memory registry update fails.
 		wg.Go(func() {
 			defer log.CapturePanic(wh.logger, &durableErr)
-			durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
+			durableResponse, durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
 		})
 	}
 
+	// Remove task tokens from the request before sending to Matching. This way, Matching doesn't
+	// store them in memory, and DescribeWorker and ListWorkers don't include them.
 	_, err = wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
 		NamespaceId:       namespaceID.String(),
-		HeartbeartRequest: request,
+		HeartbeartRequest: withoutActivityInfo(request),
 	})
 	wg.Wait()
 	if err != nil {
@@ -7970,51 +7973,68 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	if durableErr != nil {
 		return nil, durableErr
 	}
+	// The worker group's response acknowledges the heartbeat's version.
+	if durableResponse != nil {
+		return durableResponse, nil
+	}
 
 	return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 }
 
+// withoutActivityInfo returns the request without task tokens.
+func withoutActivityInfo(request *workflowservice.RecordWorkerHeartbeatRequest) *workflowservice.RecordWorkerHeartbeatRequest {
+	request = common.CloneProto(request)
+	for _, heartbeat := range request.GetWorkerHeartbeat() {
+		heartbeat.ActivityInfo = nil
+	}
+	return request
+}
+
 // recordDurableWorkerHeartbeats renews the shared lease for the workers in the request.
-func (wh *WorkflowHandler) recordDurableWorkerHeartbeats(ctx context.Context, namespaceID string, request *workflowservice.RecordWorkerHeartbeatRequest) error {
+// It also records their activity bindings and returns the worker group's response.
+func (wh *WorkflowHandler) recordDurableWorkerHeartbeats(ctx context.Context, namespaceID string, request *workflowservice.RecordWorkerHeartbeatRequest) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 	heartbeats := request.GetWorkerHeartbeat()
 	if len(heartbeats) == 0 {
-		return nil
+		return nil, nil
 	}
 	// TODO: Move the grouping key to the root of RecordWorkerHeartbeatRequest
 	// so workers in the same request cannot have different grouping keys.
 	groupingKey := heartbeats[0].GetHostInfo().GetWorkerGroupingKey()
 	for _, heartbeat := range heartbeats[1:] {
 		if heartbeat.GetHostInfo().GetWorkerGroupingKey() != groupingKey {
-			return serviceerror.NewInvalidArgument("worker heartbeats must have the same grouping key")
+			return nil, serviceerror.NewInvalidArgument("worker heartbeats must have the same grouping key")
 		}
 	}
 	// Handle older SDKs that don't set a grouping key.
 	if groupingKey == "" {
-		return nil
+		return nil, nil
 	}
-	_, err := wh.workerClient.RecordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{
+	response, err := wh.workerClient.RecordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{
 		NamespaceId:       namespaceID,
 		FrontendRequest:   newLivenessHeartbeatRequest(request, groupingKey),
 		WorkerGroupingKey: groupingKey,
 	})
-	return err
+	return response.GetFrontendResponse(), err
 }
 
-// Only liveness is tracked for now. Omit worker metadata to reduce copying and RPC size.
+// Omit worker metadata to reduce copying and RPC size.
 func newLivenessHeartbeatRequest(
 	request *workflowservice.RecordWorkerHeartbeatRequest,
 	groupingKey string,
 ) *workflowservice.RecordWorkerHeartbeatRequest {
 	heartbeats := request.GetWorkerHeartbeat()
 	groupRequest := &workflowservice.RecordWorkerHeartbeatRequest{
-		Namespace:       request.GetNamespace(),
-		Identity:        request.GetIdentity(),
-		ResourceId:      groupingKey,
-		WorkerHeartbeat: make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
+		Namespace:        request.GetNamespace(),
+		Identity:         request.GetIdentity(),
+		ResourceId:       groupingKey,
+		WorkerHeartbeat:  make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
+		Version:          request.GetVersion(),
+		HeartbeatTimeout: request.GetHeartbeatTimeout(),
 	}
 	for _, heartbeat := range heartbeats {
 		groupRequest.WorkerHeartbeat = append(groupRequest.WorkerHeartbeat, &workerpb.WorkerHeartbeat{
 			WorkerInstanceKey: heartbeat.GetWorkerInstanceKey(),
+			ActivityInfo:      heartbeat.GetActivityInfo(),
 		})
 	}
 	return groupRequest
