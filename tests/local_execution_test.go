@@ -2,6 +2,7 @@ package tests
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -884,6 +885,19 @@ func (s *localExecutionSuite) TestRetryTerminalTimeoutIsDeliveredOnNextWorkflowT
 
 func (s *localExecutionSuite) TestRejectsInvalidCommands() {
 	const invalidTime = "invalid local execution command time"
+	const invalidRetryBackoff = "invalid retry backoff in local Activity handoff"
+	retryBackoff := func(mutate func(*commandpb.LocalExecutionActivityScheduledCommandAttributes, *commandpb.LocalExecutionActivityHandoff_RetryBackoff)) func(*taskqueuepb.TaskQueue) []*commandpb.Command {
+		return func(q *taskqueuepb.TaskQueue) []*commandpb.Command {
+			command := scheduleActivityForLocalExecution(q)
+			attrs := command.GetLocalExecutionActivityScheduledCommandAttributes()
+			backoff := &commandpb.LocalExecutionActivityHandoff_RetryBackoff{
+				LastAttempt: 1, FailureTimeOffset: durationpb.New(0), Failure: &failurepb.Failure{Message: "retry me"},
+			}
+			mutate(attrs, backoff)
+			attrs.Handoff = retryLocalExecutionHandoff(backoff)
+			return []*commandpb.Command{command}
+		}
+	}
 	schedule := func(mutate func(*commandpb.LocalExecutionActivityScheduledCommandAttributes)) func(*taskqueuepb.TaskQueue) []*commandpb.Command {
 		return func(q *taskqueuepb.TaskQueue) []*commandpb.Command {
 			command := scheduleRunningActivityForLocalExecution(q, localExecutionAttempt(1))
@@ -965,6 +979,57 @@ func (s *localExecutionSuite) TestRejectsInvalidCommands() {
 				a.Handoff = &commandpb.LocalExecutionActivityHandoff{}
 			}),
 			message: "local Activity handoff is missing its state",
+		},
+		// Retry backoff handoff
+		{
+			name: "retry backoff failure offset is missing",
+			commands: retryBackoff(func(_ *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				b.FailureTimeOffset = nil
+			}),
+			message: invalidRetryBackoff,
+		},
+		{
+			name: "retry backoff failure offset is negative",
+			commands: retryBackoff(func(_ *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				b.FailureTimeOffset = durationpb.New(-time.Second)
+			}),
+			message: invalidRetryBackoff,
+		},
+		{
+			name: "retry backoff failure offset is beyond the completion time",
+			commands: retryBackoff(func(_ *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				b.FailureTimeOffset = durationpb.New(time.Hour)
+			}),
+			message: invalidRetryBackoff,
+		},
+		{
+			name: "retry backoff failure is before the Activity was scheduled",
+			commands: retryBackoff(func(a *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				a.ScheduleTimeOffset = durationpb.New(time.Nanosecond)
+				b.FailureTimeOffset = durationpb.New(0)
+			}),
+			message: invalidRetryBackoff,
+		},
+		{
+			name: "retry backoff last attempt is zero",
+			commands: retryBackoff(func(_ *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				b.LastAttempt = 0
+			}),
+			message: invalidRetryBackoff,
+		},
+		{
+			name: "retry backoff last attempt is the maximum int32",
+			commands: retryBackoff(func(_ *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				b.LastAttempt = math.MaxInt32
+			}),
+			message: invalidRetryBackoff,
+		},
+		{
+			name: "retry backoff has no failure",
+			commands: retryBackoff(func(_ *commandpb.LocalExecutionActivityScheduledCommandAttributes, b *commandpb.LocalExecutionActivityHandoff_RetryBackoff) {
+				b.Failure = nil
+			}),
+			message: invalidRetryBackoff,
 		},
 		// Activity resolution
 		{
@@ -1184,6 +1249,63 @@ func (s *localExecutionSuite) TestRejectsRetryBackoffWhenHistoryDeclinesAnotherA
 	require.ErrorContains(t, err, "local Activity handoff does not allow another attempt")
 	require.Nil(t, resp)
 	requireLocalExecutionRollback(t, env, execution)
+}
+
+func (s *localExecutionSuite) TestRejectsRetryBackoffThatRetryPolicyForbids() {
+	applicationFailure := func(info *failurepb.ApplicationFailureInfo) *failurepb.Failure {
+		return &failurepb.Failure{Message: "failed", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: info}}
+	}
+	for _, tc := range []struct {
+		name        string
+		policy      *commonpb.RetryPolicy
+		scheduleTo  time.Duration
+		lastAttempt int32
+		failure     *failurepb.Failure
+	}{
+		{
+			name:        "maximum attempts reached",
+			policy:      &commonpb.RetryPolicy{MaximumAttempts: 3},
+			lastAttempt: 3,
+			failure:     applicationFailure(&failurepb.ApplicationFailureInfo{}),
+		},
+		{
+			name:        "failure type is non-retryable by policy",
+			policy:      &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{"fatal"}},
+			lastAttempt: 1,
+			failure:     applicationFailure(&failurepb.ApplicationFailureInfo{Type: "fatal"}),
+		},
+		{
+			name:        "failure is marked non-retryable",
+			policy:      &commonpb.RetryPolicy{},
+			lastAttempt: 1,
+			failure:     applicationFailure(&failurepb.ApplicationFailureInfo{NonRetryable: true}),
+		},
+		{
+			name:        "backoff would pass the schedule-to-close timeout",
+			policy:      &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour)},
+			scheduleTo:  time.Minute,
+			lastAttempt: 1,
+			failure:     applicationFailure(&failurepb.ApplicationFailureInfo{}),
+		},
+	} {
+		s.Run(tc.name, func(s *localExecutionSuite) {
+			t := s.T()
+			env, queue, execution, task := startLocalExecutionWorkflow(t)
+			schedule := scheduleActivityForLocalExecution(queue)
+			attrs := schedule.GetLocalExecutionActivityScheduledCommandAttributes()
+			attrs.GetActivity().RetryPolicy = tc.policy
+			if tc.scheduleTo > 0 {
+				attrs.GetActivity().ScheduleToCloseTimeout = durationpb.New(tc.scheduleTo)
+			}
+			attrs.Handoff = retryLocalExecutionHandoff(&commandpb.LocalExecutionActivityHandoff_RetryBackoff{
+				LastAttempt: tc.lastAttempt, FailureTimeOffset: durationpb.New(0), Failure: tc.failure,
+			})
+			resp, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), localExecutionCompletion(env, task, schedule))
+			require.ErrorContains(t, err, "local Activity handoff does not allow another attempt")
+			require.Nil(t, resp)
+			requireLocalExecutionRollback(t, env, execution)
+		})
+	}
 }
 
 func (s *localExecutionSuite) TestRejectsOversizedResultWithoutTerminatingWorkflow() {

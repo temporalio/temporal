@@ -77,6 +77,19 @@ const (
 	StickyClearForWorkflowClose
 )
 
+type RetryActivityOptions struct {
+	FailureTime time.Time
+}
+
+type RetryActivityOption func(*RetryActivityOptions)
+
+// WithFailureTime anchors the retry backoff and expiration check at failureTime instead of the current time.
+func WithFailureTime(failureTime time.Time) RetryActivityOption {
+	return func(o *RetryActivityOptions) {
+		o.FailureTime = failureTime
+	}
+}
+
 type (
 	ActivityUpdater func(*persistencespb.ActivityInfo, MutableState) error
 
@@ -220,8 +233,7 @@ type (
 		AttachChasmRequestID(requestID string)
 
 		CloneToProto() *persistencespb.WorkflowMutableState
-		RetryActivity(ai *persistencespb.ActivityInfo, failure *failurepb.Failure) (enumspb.RetryState, error)
-		RetryLocalExecutionActivity(ai *persistencespb.ActivityInfo, failure *failurepb.Failure, failureTime time.Time) (enumspb.RetryState, error)
+		RetryActivity(ai *persistencespb.ActivityInfo, failure *failurepb.Failure, opts ...RetryActivityOption) (enumspb.RetryState, error)
 		RecordLastActivityCompleteTime(ai *persistencespb.ActivityInfo)
 		RegenerateActivityRetryTask(ai *persistencespb.ActivityInfo, newScheduledTime time.Time) error
 		GetTransientWorkflowTaskInfo(workflowTask *WorkflowTaskInfo, identity string) *historyspb.TransientWorkflowTaskInfo

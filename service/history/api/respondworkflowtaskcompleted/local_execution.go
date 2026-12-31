@@ -495,7 +495,7 @@ func (handler *workflowTaskCompletedHandler) adoptLocalExecutionRetry(
 	if err != nil {
 		return err
 	}
-	retryState, err := handler.mutableState.RetryLocalExecutionActivity(ai, backoff.GetFailure(), failed)
+	retryState, err := handler.mutableState.RetryActivity(ai, backoff.GetFailure(), historyi.WithFailureTime(failed))
 	if err != nil {
 		return err
 	}

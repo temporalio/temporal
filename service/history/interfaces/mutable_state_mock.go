@@ -3748,33 +3748,23 @@ func (mr *MockMutableStateMockRecorder) RemoveSpeculativeWorkflowTaskTimeoutTask
 }
 
 // RetryActivity mocks base method.
-func (m *MockMutableState) RetryActivity(ai *persistence.ActivityInfo, arg1 *failure.Failure) (enums.RetryState, error) {
+func (m *MockMutableState) RetryActivity(ai *persistence.ActivityInfo, arg1 *failure.Failure, opts ...RetryActivityOption) (enums.RetryState, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RetryActivity", ai, arg1)
+	varargs := []any{ai, arg1}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "RetryActivity", varargs...)
 	ret0, _ := ret[0].(enums.RetryState)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RetryActivity indicates an expected call of RetryActivity.
-func (mr *MockMutableStateMockRecorder) RetryActivity(ai, arg1 any) *gomock.Call {
+func (mr *MockMutableStateMockRecorder) RetryActivity(ai, arg1 any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryActivity", reflect.TypeOf((*MockMutableState)(nil).RetryActivity), ai, arg1)
-}
-
-// RetryLocalExecutionActivity mocks base method.
-func (m *MockMutableState) RetryLocalExecutionActivity(ai *persistence.ActivityInfo, arg1 *failure.Failure, failureTime time.Time) (enums.RetryState, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RetryLocalExecutionActivity", ai, arg1, failureTime)
-	ret0, _ := ret[0].(enums.RetryState)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// RetryLocalExecutionActivity indicates an expected call of RetryLocalExecutionActivity.
-func (mr *MockMutableStateMockRecorder) RetryLocalExecutionActivity(ai, arg1, failureTime any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryLocalExecutionActivity", reflect.TypeOf((*MockMutableState)(nil).RetryLocalExecutionActivity), ai, arg1, failureTime)
+	varargs := append([]any{ai, arg1}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryActivity", reflect.TypeOf((*MockMutableState)(nil).RetryActivity), varargs...)
 }
 
 // SessionInfo mocks base method.

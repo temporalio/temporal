@@ -144,7 +144,7 @@ func (s *workflowSuite) Test_NormalFlowShouldRescheduleActivity_UsesOriginalStar
 	originalStartedTime := s.activityInfo.GetStartedTime().AsTime()
 	s.currentMutableState.EXPECT().RecordLastActivityCompleteTime(gomock.Any())
 	s.currentMutableState.EXPECT().RetryActivity(s.activityInfo, gomock.Any()).DoAndReturn(
-		func(ai *persistencespb.ActivityInfo, _ *failurepb.Failure) (enumspb.RetryState, error) {
+		func(ai *persistencespb.ActivityInfo, _ *failurepb.Failure, _ ...historyi.RetryActivityOption) (enumspb.RetryState, error) {
 			ai.StartedTime = nil
 			return enumspb.RETRY_STATE_IN_PROGRESS, nil
 		},

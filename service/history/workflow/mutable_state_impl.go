@@ -7476,23 +7476,14 @@ func (ms *MutableStateImpl) ApplyChildWorkflowExecutionTimedOutEvent(
 func (ms *MutableStateImpl) RetryActivity(
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
+	opts ...historyi.RetryActivityOption,
 ) (enumspb.RetryState, error) {
-	return ms.retryActivity(ai, activityFailure, time.Time{})
-}
+	var options historyi.RetryActivityOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	failureTime := options.FailureTime
 
-func (ms *MutableStateImpl) RetryLocalExecutionActivity(
-	ai *persistencespb.ActivityInfo,
-	activityFailure *failurepb.Failure,
-	failureTime time.Time,
-) (enumspb.RetryState, error) {
-	return ms.retryActivity(ai, activityFailure, failureTime)
-}
-
-func (ms *MutableStateImpl) retryActivity(
-	ai *persistencespb.ActivityInfo,
-	activityFailure *failurepb.Failure,
-	failureTime time.Time,
-) (enumspb.RetryState, error) {
 	opTag := tag.WorkflowActionActivityTaskRetry
 	if err := ms.checkMutability(opTag); err != nil {
 		return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
