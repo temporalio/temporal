@@ -141,6 +141,18 @@ func (d *namespaceHandler) replicationClusters(detail *persistencespb.NamespaceD
 	return d.replicationResolverFactory(detail).ClusterNames(namespace.EmptyBusinessID)
 }
 
+// automaticActivityRescheduling reports whether SDKs should send activity bindings in worker heartbeats.
+// Disabled for multi-cluster namespaces until we add MCN support.
+func (d *namespaceHandler) automaticActivityRescheduling(name string) bool {
+	if !d.config.WorkerHeartbeatsEnabled(name) ||
+		!d.config.EnableChasm(name) ||
+		!d.config.EnableDurableWorkerHeartbeats(name) {
+		return false
+	}
+	ns, err := d.namespaceRegistry.GetNamespace(namespace.Name(name))
+	return err == nil && ns.ReplicationPolicy() == namespace.ReplicationPolicyOneCluster
+}
+
 // RegisterNamespace register a new namespace
 //
 //nolint:revive // cognitive complexity grandfathered
@@ -1325,6 +1337,7 @@ func (d *namespaceHandler) createResponse(
 			AsyncUpdate:                                   d.config.EnableUpdateWorkflowExecutionAsyncAccepted(info.Name),
 			ReportedProblemsSearchAttribute:               numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute > 0,
 			WorkerHeartbeats:                              d.config.WorkerHeartbeatsEnabled(info.Name),
+			AutomaticActivityRescheduling:                 d.automaticActivityRescheduling(info.Name),
 			WorkflowPause:                                 d.config.WorkflowPauseEnabled(info.Name),
 			StandaloneActivities:                          d.config.Activity.Enabled(info.Name),
 			StandaloneActivityStartDelay:                  d.config.Activity.Enabled(info.Name) && d.config.Activity.StartDelayEnabled(info.Name),
