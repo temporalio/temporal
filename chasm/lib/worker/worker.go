@@ -3,11 +3,16 @@
 package worker
 
 import (
+	"time"
+
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	workerpb "go.temporal.io/api/worker/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -66,26 +71,152 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 	g.Status = status
 }
 
-// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports.
-// TODO: Handle ordering so that older heartbeats cannot undo newer activity updates and retried
-// heartbeats are not applied twice.
+// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports. Each accepted report
+// gets an ACK token, which the SDK sends back with its next report.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
-) (chasm.NoValue, error) {
-	config := configFromContext(ctx)
-	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
-	// Use the minimum allowed timeout for now.
-	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-
-	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
-		leaseDuration: leaseDuration,
-	}); err != nil {
+) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+	heartbeat := req.GetFrontendRequest()
+	if err := validateHeartbeat(heartbeat); err != nil {
+		return nil, err
+	}
+	mutations, err := activityBindingMutations(heartbeat.GetWorkerHeartbeat())
+	if err != nil {
+		return nil, err
+	}
+	runID := ctx.ExecutionKey().RunID
+	sdkToken, err := decodeAckToken(heartbeat.GetVersion().GetLastAckToken(), runID)
+	if err != nil {
 		return nil, err
 	}
 
-	// Check every worker's bindings before applying any, so that a bad binding rejects the whole request.
-	heartbeats := req.GetFrontendRequest().GetWorkerHeartbeat()
+	// The first report of this run, from a new worker group or after a lease expiry. The SDK's token, if it has one,
+	// is from an expired run, which already rescheduled what it held. Accept the report whatever its token.
+	if g.AckSequence == 0 {
+		if err := g.renewLease(ctx, heartbeat); err != nil {
+			return nil, err
+		}
+		return g.acceptReport(ctx, heartbeat, mutations, runID)
+	}
+
+	// The SDK's token is from an earlier run: it never got this run's first ACK, so the report repeats changes already
+	// applied. Re-applying them is fine, because each task's state is its last operation.
+	if sdkToken.runID != runID {
+		if err := g.renewLease(ctx, heartbeat); err != nil {
+			return nil, err
+		}
+		return g.acceptReport(ctx, heartbeat, mutations, runID)
+	}
+
+	if err := g.renewLease(ctx, heartbeat); err != nil {
+		return nil, err
+	}
+	order := compareAckTokens(sdkToken, ackToken{runID: runID, sequence: g.AckSequence})
+
+	// The SDK has an ACK this run never issued, such as after a failover, so the report may be missing changes. Don't
+	// apply or acknowledge it.
+	if order == ackTokenAhead {
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+	}
+
+	// The SDK has the latest ACK, so the report holds exactly the changes since then.
+	if order == ackTokenCurrent {
+		return g.acceptReport(ctx, heartbeat, mutations, runID)
+	}
+
+	// The SDK's token is behind: later ACKs were lost, so the report repeats changes already applied. Re-applying them
+	// is fine, because each task's state is its last operation.
+	return g.acceptReport(ctx, heartbeat, mutations, runID)
+}
+
+func (g *WorkerGroup) renewLease(ctx chasm.MutableContext, heartbeat *workflowservice.RecordWorkerHeartbeatRequest) error {
+	return transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration(ctx, heartbeat)})
+}
+
+// acceptReport applies each worker's bindings and issues this run's next ACK token.
+func (g *WorkerGroup) acceptReport(
+	ctx chasm.MutableContext,
+	heartbeat *workflowservice.RecordWorkerHeartbeatRequest,
+	mutations []set.Mutation[string],
+	runID string,
+) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+	for i, worker := range heartbeat.GetWorkerHeartbeat() {
+		if err := g.applyActivityBindings(ctx, worker.GetWorkerInstanceKey(), mutations[i]); err != nil {
+			return nil, err
+		}
+	}
+	g.AckSequence++
+	token, err := ackToken{runID: runID, sequence: g.AckSequence}.encode()
+	if err != nil {
+		return nil, err
+	}
+	return &workflowservice.RecordWorkerHeartbeatResponse{
+		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
+		AckToken: token,
+	}, nil
+}
+
+// ackToken identifies an accepted report: the run that accepted it and its sequence number in that run.
+type ackToken struct {
+	runID    string
+	sequence int64
+}
+
+// decodeAckToken decodes the SDK's last ACK token. An empty token means the SDK has no ACK yet, so its report holds
+// every change since the run started: sequence 0 of this run.
+func decodeAckToken(data []byte, runID string) (ackToken, error) {
+	if len(data) == 0 {
+		return ackToken{runID: runID}, nil
+	}
+	var token workerstatepb.HeartbeatAckToken
+	if err := proto.Unmarshal(data, &token); err != nil {
+		return ackToken{}, serviceerror.NewInvalidArgument("malformed heartbeat ACK token")
+	}
+	return ackToken{runID: token.GetRunId(), sequence: token.GetSequence()}, nil
+}
+
+func (t ackToken) encode() ([]byte, error) {
+	return proto.Marshal(&workerstatepb.HeartbeatAckToken{RunId: t.runID, Sequence: t.sequence})
+}
+
+// ackTokenOrder says how the SDK's token relates to the latest token of the same run.
+type ackTokenOrder int
+
+const (
+	ackTokenBehind ackTokenOrder = iota
+	ackTokenCurrent
+	ackTokenAhead
+)
+
+func compareAckTokens(sdk, latest ackToken) ackTokenOrder {
+	switch {
+	case sdk.sequence < latest.sequence:
+		return ackTokenBehind
+	case sdk.sequence == latest.sequence:
+		return ackTokenCurrent
+	default:
+		return ackTokenAhead
+	}
+}
+
+func validateHeartbeat(heartbeat *workflowservice.RecordWorkerHeartbeatRequest) error {
+	if heartbeat.GetHeartbeatTimeout().AsDuration() < 0 {
+		return serviceerror.NewInvalidArgument("negative worker heartbeat timeouts are not supported")
+	}
+	return nil
+}
+
+// leaseDuration returns the heartbeat timeout the SDK requests, but no less than the namespace minimum. Unset or zero
+// uses the minimum.
+func leaseDuration(ctx chasm.MutableContext, heartbeat *workflowservice.RecordWorkerHeartbeatRequest) time.Duration {
+	minimum := configFromContext(ctx).MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
+	return max(heartbeat.GetHeartbeatTimeout().AsDuration(), minimum)
+}
+
+// activityBindingMutations checks every worker's bindings before any are applied, so that a bad binding rejects the
+// whole request.
+func activityBindingMutations(heartbeats []*workerpb.WorkerHeartbeat) ([]set.Mutation[string], error) {
 	mutations := make([]set.Mutation[string], len(heartbeats))
 	for i, heartbeat := range heartbeats {
 		mutation, err := activityBindingMutation(heartbeat)
@@ -94,14 +225,7 @@ func (g *WorkerGroup) recordHeartbeat(
 		}
 		mutations[i] = mutation
 	}
-
-	for i, heartbeat := range heartbeats {
-		if err := g.applyActivityBindings(ctx, heartbeat.GetWorkerInstanceKey(), mutations[i]); err != nil {
-			return nil, err
-		}
-	}
-
-	return nil, nil
+	return mutations, nil
 }
 
 // activityBindingMutation turns one worker's reported bindings into a mutation. The bindings are applied

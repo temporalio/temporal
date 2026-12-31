@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/protorequire"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // TestRecordHeartbeat verifies the initial lease and renewal using CHASM time.
@@ -27,7 +28,8 @@ func TestRecordHeartbeat(t *testing.T) {
 	_, err := group.recordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{})
 	require.NoError(t, err)
 	protorequire.ProtoEqual(t, &workerstatepb.WorkerGroupState{
-		Status: workerstatepb.WORKER_GROUP_STATUS_ACTIVE,
+		Status:      workerstatepb.WORKER_GROUP_STATUS_ACTIVE,
+		AckSequence: 1,
 	}, group.WorkerGroupState)
 	require.Equal(t, []chasm.MockTask{{
 		Component:  group,
@@ -60,6 +62,43 @@ func TestRecordHeartbeatInactiveGroup(t *testing.T) {
 	require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
 	protorequire.ProtoEqual(t, before, group.WorkerGroupState)
 	require.Len(t, ctx.Tasks, 1)
+}
+
+func TestRecordHeartbeatLeaseDuration(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0).UTC()
+	for _, tc := range []struct {
+		name    string
+		timeout *durationpb.Duration
+		lease   time.Duration
+	}{
+		{name: "unset uses the minimum", lease: time.Minute},
+		{name: "shorter than the minimum", timeout: durationpb.New(30 * time.Second), lease: time.Minute},
+		{name: "longer than the minimum", timeout: durationpb.New(5 * time.Minute), lease: 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{
+				HandleNow: func(chasm.Component) time.Time { return now },
+			}}
+			configureHeartbeatContext(t, ctx)
+			req := newGroupHeartbeatRequest("group", "worker")
+			req.FrontendRequest.HeartbeatTimeout = tc.timeout
+			_, err := newWorkerGroup().recordHeartbeat(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, now.Add(tc.lease), ctx.Tasks[0].Attributes.ScheduledTime)
+		})
+	}
+}
+
+func TestRecordHeartbeatRejectsNegativeTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	configureHeartbeatContext(t, ctx)
+	req := newGroupHeartbeatRequest("group", "worker")
+	req.FrontendRequest.HeartbeatTimeout = durationpb.New(-time.Second)
+	_, err := newWorkerGroup().recordHeartbeat(ctx, req)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
 }
 
 func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) {
