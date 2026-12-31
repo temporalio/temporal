@@ -4418,25 +4418,25 @@ func recordTaskStarted[T any](
 	backlogRetryDelay time.Duration,
 	record func(context.Context) (T, error),
 ) (T, error) {
+	recordCtx, cancel := newRecordTaskStartedContext(ctx, task)
+	defer cancel()
 	if !task.isSyncMatchTask() {
-		return recordBacklogTaskStarted(ctx, logger, backlogRetryDelay, record)
+		return recordBacklogTaskStarted(recordCtx, logger, backlogRetryDelay, record)
 	}
-	recordWithTimeout := func() (T, error) {
-		ctx, cancel := newRecordTaskStartedContext(ctx, task)
-		defer cancel()
-		return record(ctx)
-	}
-	resp, err := recordWithTimeout()
+	resp, err := record(recordCtx)
 	if common.IsContextDeadlineExceededErr(err) && ctx.Err() == nil {
 		task.answerCaller(err)
-		resp, err = recordWithTimeout()
+		// Both calls together take no longer than the calls for a backlog task.
+		retryCtx, cancelRetry := context.WithTimeout(ctx, recordTaskStartedDefaultTimeout-recordTaskStartedSyncMatchTimeout)
+		defer cancelRetry()
+		resp, err = record(retryCtx)
 	}
 	return resp, err
 }
 
 // recordBacklogTaskStarted is recordTaskStarted for a task without a waiting caller. The second call starts after
 // retryDelay, or never if retryDelay is 0. It doesn't cancel the first call, because that could interrupt the save in
-// History. History has to acquire the shard again after an interrupted save.
+// History. History has to acquire the shard again after an interrupted save. Both calls end at the deadline of ctx.
 func recordBacklogTaskStarted[T any](
 	ctx context.Context,
 	logger log.Logger,
@@ -4453,7 +4453,7 @@ func recordBacklogTaskStarted[T any](
 	results := make(chan result, 2)
 	// The handler of the poll only captures panics in its own goroutine. The error must be retryable, because the poll
 	// drops the task after an internal error.
-	recordWithoutPanic := func(ctx context.Context) (res result) {
+	recordWithoutPanic := func() (res result) {
 		defer log.CapturePanicWithHook(logger, &res.err, func(err error) {
 			res.err = serviceerror.NewUnavailable(err.Error())
 		})
@@ -4461,9 +4461,7 @@ func recordBacklogTaskStarted[T any](
 		return res
 	}
 	call := func() {
-		ctx, cancel := context.WithTimeout(ctx, recordTaskStartedDefaultTimeout)
-		defer cancel()
-		results <- recordWithoutPanic(ctx)
+		results <- recordWithoutPanic()
 	}
 
 	go call()
@@ -4503,7 +4501,7 @@ func newRecordTaskStartedContext(
 	task *internalTask,
 ) (context.Context, context.CancelFunc) {
 	timeout := recordTaskStartedDefaultTimeout
-	if task.isSyncMatchTask() && !task.callerAnswered {
+	if task.isSyncMatchTask() {
 		timeout = recordTaskStartedSyncMatchTimeout
 	}
 

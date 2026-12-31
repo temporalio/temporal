@@ -923,6 +923,28 @@ func (s *matchingEngineSuite) testSyncMatchDeliversStartedWorkflowTask(firstResp
 	s.Equal(tv.WorkflowID(), result.resp.GetWorkflowExecution().GetWorkflowId(), "the worker did not get the started task")
 }
 
+// History never answers. The caller of a sync match must get its answer after the first call.
+func TestRecordSyncMatchTaskStartedWithoutResponse(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		task := &internalTask{responseC: make(chan taskResponse, 1)}
+		start := time.Now()
+		var callTimes []time.Duration
+		var callerAnswered []bool
+		_, err := recordTaskStarted(t.Context(), log.NewNoopLogger(), task, 0, func(ctx context.Context) (int, error) {
+			callTimes = append(callTimes, time.Since(start))
+			callerAnswered = append(callerAnswered, len(task.responseC) == 1)
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, []time.Duration{0, recordTaskStartedSyncMatchTimeout}, callTimes)
+		require.Equal(t, []bool{false, true}, callerAnswered)
+		require.Equal(t, recordTaskStartedDefaultTimeout, time.Since(start))
+	})
+}
+
 func TestRecordBacklogTaskStarted(t *testing.T) {
 	t.Parallel()
 
@@ -934,14 +956,14 @@ func TestRecordBacklogTaskStarted(t *testing.T) {
 	unavailable := serviceerror.NewUnavailable("unavailable")
 	alreadyStarted := serviceerrors.NewTaskAlreadyStarted("Activity")
 	for _, tc := range []struct {
-		name        string
-		replies     []reply // of the first and the second call
-		pollTimeout time.Duration
-		noRetry     bool
-		wantCall    int // the call that delivers the task, 0 for none
-		wantErr     error
-		wantCalls   int
-		wantAfter   time.Duration
+		name      string
+		replies   []reply // of the first and the second call
+		timeout   time.Duration
+		noRetry   bool
+		wantCall  int // the call that delivers the task, 0 for none
+		wantErr   error
+		wantCalls int
+		wantAfter time.Duration
 	}{
 		{name: "InTime", replies: []reply{{after: 900 * time.Millisecond}}, wantCall: 1, wantCalls: 1, wantAfter: 900 * time.Millisecond},
 		{name: "FailsInTime", replies: []reply{{err: alreadyStarted}}, wantErr: alreadyStarted, wantCalls: 1},
@@ -949,13 +971,13 @@ func TestRecordBacklogTaskStarted(t *testing.T) {
 		{name: "FirstSlow", replies: []reply{{after: 9 * time.Second}, {after: never}}, wantCall: 1, wantCalls: 2, wantAfter: 9 * time.Second},
 		{name: "SecondFailsFirstSlow", replies: []reply{{after: 3 * time.Second}, {err: unavailable}}, wantCall: 1, wantCalls: 2, wantAfter: 3 * time.Second},
 		{name: "FirstLostNoRetry", replies: []reply{{after: never}}, noRetry: true, wantErr: context.DeadlineExceeded, wantCalls: 1, wantAfter: 10 * time.Second},
-		{name: "BothLost", replies: []reply{{after: never}, {after: never}}, wantErr: context.DeadlineExceeded, wantCalls: 2, wantAfter: 11 * time.Second},
+		{name: "BothLost", replies: []reply{{after: never}, {after: never}}, wantErr: context.DeadlineExceeded, wantCalls: 2, wantAfter: 10 * time.Second},
 		{name: "FirstLostSecondFails", replies: []reply{{after: never}, {err: alreadyStarted}}, wantErr: alreadyStarted, wantCalls: 2, wantAfter: 10 * time.Second},
-		{name: "PollEnds", replies: []reply{{after: never}, {after: never}}, pollTimeout: 2 * time.Second, wantErr: context.DeadlineExceeded, wantCalls: 2, wantAfter: 2 * time.Second},
+		{name: "PollEnds", replies: []reply{{after: never}, {after: never}}, timeout: 2 * time.Second, wantErr: context.DeadlineExceeded, wantCalls: 2, wantAfter: 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), cmp.Or(tc.pollTimeout, time.Minute))
+				ctx, cancel := context.WithTimeout(t.Context(), cmp.Or(tc.timeout, recordTaskStartedDefaultTimeout))
 				defer cancel()
 				var calls atomic.Int32
 				start := time.Now()
