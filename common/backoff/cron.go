@@ -48,8 +48,15 @@ func GetBackoffForNextSchedule(cronSchedule string, scheduledTime time.Time, now
 		nextScheduleTime = scheduledUTCTime
 	} else {
 		nextScheduleTime = schedule.Next(scheduledUTCTime)
-		// Calculate the next schedule start time which is nearest to now (right after now).
 		for !nextScheduleTime.IsZero() && nextScheduleTime.Before(nowUTC) {
+			// @every aligns the first tick to a whole second. Skip complete intervals
+			// from that tick so a run due exactly at now still has zero backoff.
+			if every, ok := schedule.(cron.ConstantDelaySchedule); ok {
+				if skip := nowUTC.Sub(nextScheduleTime).Truncate(every.Delay); skip > 0 {
+					nextScheduleTime = nextScheduleTime.Add(skip)
+					continue
+				}
+			}
 			nextScheduleTime = schedule.Next(nextScheduleTime)
 		}
 	}
