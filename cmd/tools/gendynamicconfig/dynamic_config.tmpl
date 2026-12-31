@@ -55,23 +55,20 @@ func New{{$P.Name}}TypedSetting[T any](key string, def T, description string) {{
 	// If even deep copy won't even work, we should panic early. Do that by calling deep copy once here.
 	_ = deepCopyForMapstructure(def)
 
-	s := {{$P.Name}}TypedSetting[T]{
-		key:         MakeKey(key),
-		def:         def,
-		convert:     ConvertStructure[T](def),
-		description: description,
-	}
-	register(s)
-	return s
+	return new{{$P.Name}}TypedSetting(key, conversion[T]{convert: ConvertStructure(def)}, def, description)
 }
 
 // New{{$P.Name}}TypedSettingWithConverter creates a setting with a custom converter function.
 func New{{$P.Name}}TypedSettingWithConverter[T any](key string, convert func(any) (T, error), def T, description string) {{$P.Name}}TypedSetting[T] {
+	return new{{$P.Name}}TypedSetting(key, conversion[T]{convert: convert}, def, description)
+}
+
+func new{{$P.Name}}TypedSetting[T any](key string, conversion conversion[T], def T, description string) {{$P.Name}}TypedSetting[T] {
 	{{/* Do not warn on shared structure here, it's the converter's concern. */ -}}
 	s := {{$P.Name}}TypedSetting[T]{
 		key:         MakeKey(key),
 		def:         def,
-		convert:     convert,
+		conversion:  conversion,
 		description: description,
 	}
 	register(s)
@@ -80,11 +77,15 @@ func New{{$P.Name}}TypedSettingWithConverter[T any](key string, convert func(any
 
 // New{{$P.Name}}TypedSettingWithConstrainedDefault creates a setting with a compound default value.
 func New{{$P.Name}}TypedSettingWithConstrainedDefault[T any](key string, convert func(any) (T, error), cdef []TypedConstrainedValue[T], description string) {{$P.Name}}TypedConstrainedDefaultSetting[T] {
+	return new{{$P.Name}}TypedConstrainedDefaultSetting(key, conversion[T]{convert: convert}, cdef, description)
+}
+
+func new{{$P.Name}}TypedConstrainedDefaultSetting[T any](key string, conversion conversion[T], cdef []TypedConstrainedValue[T], description string) {{$P.Name}}TypedConstrainedDefaultSetting[T] {
 	{{/* Do not warn on shared structure here, it's the converter's concern. */ -}}
 	s := {{$P.Name}}TypedConstrainedDefaultSetting[T]{
 		key:         MakeKey(key),
 		cdef:        cdef,
-		convert:     convert,
+		conversion:  conversion,
 		description: description,
 	}
 	register(s)
@@ -94,14 +95,14 @@ func New{{$P.Name}}TypedSettingWithConstrainedDefault[T any](key string, convert
 func (s {{$P.Name}}TypedSetting[T]) Key() Key               { return s.key }
 func (s {{$P.Name}}TypedSetting[T]) Precedence() Precedence { return Precedence{{$P.Name}} }
 func (s {{$P.Name}}TypedSetting[T]) Validate(v any) error {
-	_, err := s.convert(v)
+	_, err := s.conversion.convert(v)
 	return err
 }
 
 func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Precedence() Precedence { return Precedence{{$P.Name}} }
 func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Validate(v any) error {
-	_, err := s.convert(v)
+	_, err := s.conversion.convert(v)
 	return err
 }
 
@@ -129,7 +130,7 @@ func (s {{$P.Name}}TypedSetting[T]) Get(c *Collection) TypedPropertyFnWith{{$P.N
 			c,
 			s.key,
 			s.def,
-			s.convert,
+			s.conversion,
 			prec,
 		)
 	}
@@ -146,7 +147,7 @@ func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Get(c *Collection) TypedPr
 			c,
 			s.key,
 			s.cdef,
-			s.convert,
+			s.conversion,
 			prec,
 		)
 	}
@@ -166,7 +167,7 @@ func (s {{$P.Name}}TypedSetting[T]) Subscribe(c *Collection) TypedSubscribableWi
 	return func({{$P.GoArgs}}, callback func(T)) (T, func()) {
 {{- end}}
 		prec := {{template "lookupConstraints" $P}}
-		return subscribe(c, s.key, s.def, s.convert, prec, callback)
+		return subscribe(c, s.key, s.def, s.conversion, prec, callback)
 	}
 }
 
@@ -174,7 +175,7 @@ func (s {{$P.Name}}TypedSetting[T]) dispatchUpdate(c *Collection, sub any, cvs [
 	dispatchUpdate(
 		c,
 		s.key,
-		s.convert,
+		s.conversion,
 		sub.(*subscription[T]),
 		cvs,
 	)
@@ -184,14 +185,14 @@ func (s {{$P.Name}}TypedSetting[T]) dispatchUpdate(c *Collection, sub any, cvs [
 func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Subscribe(c *Collection) TypedSubscribable[T] {
 	return func(callback func(T)) (T, func()) {
 		prec := {{template "lookupConstraints" $P}}
-		return subscribeWithConstrainedDefault(c, s.key, s.cdef, s.convert, prec, callback)
+		return subscribeWithConstrainedDefault(c, s.key, s.cdef, s.conversion, prec, callback)
 	}
 }
 {{- else -}}
 func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Subscribe(c *Collection) TypedSubscribableWith{{$P.Name}}Filter[T] {
 	return func({{$P.GoArgs}}, callback func(T)) (T, func()) {
 		prec := {{template "lookupConstraints" $P}}
-		return subscribeWithConstrainedDefault(c, s.key, s.cdef, s.convert, prec, callback)
+		return subscribeWithConstrainedDefault(c, s.key, s.cdef, s.conversion, prec, callback)
 	}
 }
 {{- end}}
@@ -200,7 +201,7 @@ func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) dispatchUpdate(c *Collecti
 	dispatchUpdateWithConstrainedDefault(
 		c,
 		s.key,
-		s.convert,
+		s.conversion,
 		sub.(*subscription[T]),
 		cvs,
 	)
@@ -220,11 +221,11 @@ type {{$P.Name}}{{$T.Name}}Setting = {{$P.Name}}TypedSetting[{{$T.GoType}}]
 type {{$P.Name}}{{$T.Name}}ConstrainedDefaultSetting = {{$P.Name}}TypedConstrainedDefaultSetting[{{$T.GoType}}]
 
 func New{{$P.Name}}{{$T.Name}}Setting(key string, def {{$T.GoType}}, description string) {{$P.Name}}{{$T.Name}}Setting {
-	return New{{$P.Name}}TypedSettingWithConverter[{{$T.GoType}}](key, convert{{$T.Name}}, def, description)
+	return new{{$P.Name}}TypedSetting(key, conversion[{{$T.GoType}}]{convert: convert{{$T.Name}}{{if $T.Uncached}}, uncached: true{{end}}}, def, description)
 }
 
 func New{{$P.Name}}{{$T.Name}}SettingWithConstrainedDefault(key string, cdef []TypedConstrainedValue[{{$T.GoType}}], description string) {{$P.Name}}{{$T.Name}}ConstrainedDefaultSetting {
-	return New{{$P.Name}}TypedSettingWithConstrainedDefault[{{$T.GoType}}](key, convert{{$T.Name}}, cdef, description)
+	return new{{$P.Name}}TypedConstrainedDefaultSetting(key, conversion[{{$T.GoType}}]{convert: convert{{$T.Name}}{{if $T.Uncached}}, uncached: true{{end}}}, cdef, description)
 }
 
 {{if eq $P.Name "Global" -}}
