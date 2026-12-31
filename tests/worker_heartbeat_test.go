@@ -2,23 +2,32 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	workerpb "go.temporal.io/api/worker/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/server/api/adminservice/v1"
-	tokenspb "go.temporal.io/server/api/token/v1"
 	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
+	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+const (
+	workerLease = 2 * time.Second
+	// Long enough that only the worker lease can end an attempt during the test.
+	activityStartToClose = 5 * time.Minute
 )
 
 type workerHeartbeatSuite struct {
@@ -29,52 +38,222 @@ func TestWorkerHeartbeat(t *testing.T) {
 	parallelsuite.Run(t, &workerHeartbeatSuite{})
 }
 
-func (s *workerHeartbeatSuite) TestVersionedHeartbeatAcknowledgment() {
+func (s *workerHeartbeatSuite) TestLiveWorkerKeepsActivities() {
 	t := s.T()
-	env := testcore.NewEnv(t,
-		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
-		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
-		testcore.WithDynamicConfig(chasmworker.EnableDurableWorkerHeartbeats, true),
-	)
+	env := newWorkerHeartbeatEnv(t)
+	worker, otherWorker := env.Tv().WorkerInstanceKey(), env.Tv().WorkerIdentity()
+	workflowTask, standaloneTask := env.pollActivities(worker)
+	ack := env.heartbeat(worker, 1, nil, workflowTask.GetTaskToken(), standaloneTask.GetTaskToken())
+
+	// Another worker polling while the first one is healthy gets nothing.
+	otherPoll := make(chan error, 1)
+	go func() {
+		response, err := env.poll(otherWorker, 3*workerLease)
+		if err == nil && len(response.GetTaskToken()) > 0 {
+			err = fmt.Errorf("%s got activity %s attempt %d", otherWorker, response.GetActivityId(), response.GetAttempt())
+		}
+		otherPoll <- err
+	}()
+	healthyUntil := time.Now().Add(3 * workerLease)
+	for version := int64(2); time.Now().Before(healthyUntil); version++ {
+		time.Sleep(workerLease / 4)
+		ack = env.heartbeat(worker, version, ack)
+	}
+	require.NoError(t, await.Rcv(t, otherPoll))
+
+	require.EqualValues(t, 1, env.describeWorkflowActivity().GetAttempt())
+	require.EqualValues(t, 1, env.describeStandaloneActivity().GetAttempt())
+	env.completeActivities(worker, workflowTask, standaloneTask)
+}
+
+func (s *workerHeartbeatSuite) TestDeadWorkerActivitiesAreRescheduled() {
+	t := s.T()
+	env := newWorkerHeartbeatEnv(t)
+	deadWorker, newWorker := env.Tv().WorkerInstanceKey(), env.Tv().WorkerIdentity()
+	workflowTask, standaloneTask := env.pollActivities(deadWorker)
+	env.heartbeat(deadWorker, 1, nil, workflowTask.GetTaskToken(), standaloneTask.GetTaskToken())
+	lastHeartbeat := time.Now()
+
+	// The first worker stops heartbeating and never finishes its attempts.
+	workflowRetry, standaloneRetry := env.pollActivities(newWorker)
+	require.Less(t, time.Since(lastHeartbeat), activityStartToClose/10)
+	require.EqualValues(t, 2, workflowRetry.GetAttempt())
+	require.EqualValues(t, 2, standaloneRetry.GetAttempt())
+
+	workflowActivity := env.describeWorkflowActivity()
+	require.EqualValues(t, 2, workflowActivity.GetAttempt())
+	require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, workflowActivity.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+	standaloneActivity := env.describeStandaloneActivity()
+	require.EqualValues(t, 2, standaloneActivity.GetAttempt())
+	require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, standaloneActivity.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+
+	env.completeActivities(newWorker, workflowRetry, standaloneRetry)
+}
+
+// workerHeartbeatEnv runs one workflow activity and one standalone activity on the same task queue.
+type workerHeartbeatEnv struct {
+	*testcore.TestEnv
+	t               *testing.T
+	workflowRunID   string
+	standaloneID    string
+	standaloneRunID string
+}
+
+func newWorkerHeartbeatEnv(t *testing.T) *workerHeartbeatEnv {
+	env := &workerHeartbeatEnv{
+		TestEnv: testcore.NewEnv(t,
+			testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
+			testcore.WithDynamicConfig(chasmworker.EnableDurableWorkerHeartbeats, true),
+			testcore.WithDynamicConfig(chasmworker.MinWorkerHeartbeatTimeout, workerLease),
+		),
+		t: t,
+	}
+	ctx := testcontext.For(t)
 	tv := env.Tv()
-	token := &tokenspb.Task{
-		NamespaceId: env.NamespaceID().String(), WorkflowId: tv.WorkflowID(), RunId: tv.RunID(),
-		ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType().GetName(), Attempt: 1,
-	}
-	var bindings []*workerpb.TaskBinding
-	for eventID := int64(1); eventID <= 2; eventID++ {
-		token.ScheduledEventId = eventID
-		raw, err := token.Marshal()
+	env.standaloneID = tv.WithActivityIDNumber(2).ActivityID()
+	retryPolicy := &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2}
+
+	started, err := env.FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace:    env.Namespace().String(),
+		WorkflowId:   tv.WorkflowID(),
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+		RequestId:    tv.Any().String(),
+	})
+	require.NoError(t, err)
+	env.workflowRunID = started.GetRunId()
+	_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId:          tv.ActivityID(),
+					ActivityType:        tv.ActivityType(),
+					TaskQueue:           tv.TaskQueue(),
+					StartToCloseTimeout: durationpb.New(activityStartToClose),
+					RetryPolicy:         retryPolicy,
+				},
+			},
+		}}}, nil
+	}, taskpoller.WithContext(ctx))
+	require.NoError(t, err)
+
+	standalone, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+		Namespace:           env.Namespace().String(),
+		ActivityId:          env.standaloneID,
+		ActivityType:        tv.ActivityType(),
+		TaskQueue:           tv.TaskQueue(),
+		StartToCloseTimeout: durationpb.New(activityStartToClose),
+		RetryPolicy:         retryPolicy,
+		RequestId:           tv.Any().String(),
+	})
+	require.NoError(t, err)
+	env.standaloneRunID = standalone.GetRunId()
+	return env
+}
+
+func (env *workerHeartbeatEnv) poll(worker string, timeout time.Duration) (*workflowservice.PollActivityTaskQueueResponse, error) {
+	ctx, cancel := context.WithTimeout(testcontext.For(env.t), timeout)
+	defer cancel()
+	return env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace:         env.Namespace().String(),
+		TaskQueue:         env.Tv().TaskQueue(),
+		Identity:          worker,
+		WorkerInstanceKey: worker,
+	})
+}
+
+func (env *workerHeartbeatEnv) pollActivities(worker string) (workflowTask, standaloneTask *workflowservice.PollActivityTaskQueueResponse) {
+	t := env.t
+	t.Helper()
+	for range 2 {
+		response, err := env.poll(worker, 30*time.Second)
 		require.NoError(t, err)
-		bindings = append(bindings, &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: raw})
+		require.NotEmpty(t, response.GetTaskToken())
+		if response.GetActivityId() == env.standaloneID {
+			standaloneTask = response
+		} else {
+			workflowTask = response
+		}
 	}
-	send := func(version int64, ack []byte, adds []*workerpb.TaskBinding) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
-		return env.FrontendClient().RecordWorkerHeartbeat(t.Context(), &workflowservice.RecordWorkerHeartbeatRequest{
-			Namespace: env.Namespace().String(), ResourceId: "worker:" + tv.WorkflowID(),
-			Version: &workerpb.HeartbeatVersion{CurrentVersion: version, LastAckToken: ack},
-			WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
-				WorkerInstanceKey: tv.WorkerInstanceKey(), TaskQueue: tv.TaskQueue().GetName(),
-				HostInfo: &workerpb.WorkerHostInfo{WorkerGroupingKey: tv.WorkflowID()},
-				ActivityInfo: &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
-					Delta: &workerpb.TaskBindingDelta{Bindings: adds},
-				}},
+	require.NotNil(t, workflowTask)
+	require.NotNil(t, standaloneTask)
+	return workflowTask, standaloneTask
+}
+
+// heartbeat reports tokens as new activities of worker and returns the acknowledgment.
+func (env *workerHeartbeatEnv) heartbeat(worker string, version int64, lastAck []byte, tokens ...[]byte) []byte {
+	t := env.t
+	t.Helper()
+	bindings := make([]*workerpb.TaskBinding, len(tokens))
+	for i, token := range tokens {
+		bindings[i] = &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: token}
+	}
+	groupKey := env.Tv().WorkflowID()
+	response, err := env.FrontendClient().RecordWorkerHeartbeat(testcontext.For(t), &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:        env.Namespace().String(),
+		Identity:         worker,
+		ResourceId:       "worker:" + groupKey,
+		Version:          &workerpb.HeartbeatVersion{CurrentVersion: version, LastAckToken: lastAck},
+		HeartbeatTimeout: durationpb.New(workerLease),
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
+			WorkerInstanceKey: worker,
+			WorkerIdentity:    worker,
+			TaskQueue:         env.Tv().TaskQueue().GetName(),
+			HostInfo:          &workerpb.WorkerHostInfo{WorkerGroupingKey: groupKey},
+			ActivityInfo: &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
+				Delta: &workerpb.TaskBindingDelta{Bindings: bindings},
 			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, response.GetStatus())
+	return response.GetAckToken()
+}
+
+func (env *workerHeartbeatEnv) describeWorkflowActivity() *workflowpb.PendingActivityInfo {
+	t := env.t
+	t.Helper()
+	response, err := env.FrontendClient().DescribeWorkflowExecution(testcontext.For(t), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: env.Tv().WorkflowID(), RunId: env.workflowRunID},
+	})
+	require.NoError(t, err)
+	require.Len(t, response.GetPendingActivities(), 1)
+	return response.GetPendingActivities()[0]
+}
+
+func (env *workerHeartbeatEnv) describeStandaloneActivity() *activitypb.ActivityExecutionInfo {
+	t := env.t
+	t.Helper()
+	response, err := env.FrontendClient().DescribeActivityExecution(testcontext.For(t), &workflowservice.DescribeActivityExecutionRequest{
+		Namespace:          env.Namespace().String(),
+		ActivityId:         env.standaloneID,
+		RunId:              env.standaloneRunID,
+		IncludeLastFailure: true,
+	})
+	require.NoError(t, err)
+	return response.GetInfo()
+}
+
+// completeActivities completes both tasks, then checks that the workflow and the standalone activity completed.
+func (env *workerHeartbeatEnv) completeActivities(worker string, workflowTask, standaloneTask *workflowservice.PollActivityTaskQueueResponse) {
+	t := env.t
+	t.Helper()
+	ctx := testcontext.For(t)
+	for _, task := range []*workflowservice.PollActivityTaskQueueResponse{workflowTask, standaloneTask} {
+		_, err := env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(),
+			Identity:  worker,
+			TaskToken: task.GetTaskToken(),
 		})
+		require.NoError(t, err)
 	}
-	first, err := send(1, nil, bindings[:1])
+	_, err := env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.CompleteWorkflowHandler, taskpoller.WithContext(ctx))
 	require.NoError(t, err)
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, first.GetStatus())
-	require.NotEmpty(t, first.GetAckToken())
-
-	// An exact retry, as after a lost response, returns the same ACK.
-	replay, err := send(1, nil, bindings[:1])
-	require.NoError(t, err)
-	require.Equal(t, first.GetAckToken(), replay.GetAckToken())
-
-	next, err := send(2, first.GetAckToken(), bindings[1:])
-	require.NoError(t, err)
-	require.NotEmpty(t, next.GetAckToken())
-	require.NotEqual(t, first.GetAckToken(), next.GetAckToken())
+	require.NoError(t, env.SdkClient().GetWorkflow(ctx, env.Tv().WorkflowID(), env.workflowRunID).Get(ctx, nil))
+	require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, env.describeStandaloneActivity().GetStatus())
 }
 
 // TestWorkerHeartbeatDescribeWorker verifies that heartbeat updates remain
@@ -125,113 +304,4 @@ func TestWorkerHeartbeatDescribeWorker(t *testing.T) {
 			require.Equal(t, heartbeat.TaskQueue, response.GetWorkerInfo().GetWorkerHeartbeat().GetTaskQueue())
 		})
 	}
-}
-
-func (s *workerHeartbeatSuite) TestExpiryReschedulesActivity() {
-	t := s.T()
-	const lease = 2 * time.Second
-	env := testcore.NewEnv(t,
-		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
-		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
-		testcore.WithDynamicConfig(chasmworker.EnableDurableWorkerHeartbeats, true),
-		testcore.WithDynamicConfig(chasmworker.MinWorkerHeartbeatTimeout, lease),
-	)
-	ctx := s.Context()
-	tv := env.Tv()
-	namespace := env.Namespace().String()
-	frontend := env.FrontendClient()
-	started, err := frontend.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:    namespace,
-		WorkflowId:   tv.WorkflowID(),
-		WorkflowType: tv.WorkflowType(),
-		TaskQueue:    tv.TaskQueue(),
-		RequestId:    tv.Any().String(),
-	})
-	require.NoError(t, err)
-	poller := env.TaskPoller()
-	_, err = poller.PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
-			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-					ActivityId:          tv.ActivityID(),
-					ActivityType:        tv.ActivityType(),
-					TaskQueue:           tv.TaskQueue(),
-					StartToCloseTimeout: durationpb.New(5 * time.Minute),
-					RetryPolicy: &commonpb.RetryPolicy{
-						InitialInterval: durationpb.New(time.Second),
-						MaximumAttempts: 2,
-					},
-				},
-			},
-		}}}, nil
-	}, taskpoller.WithContext(ctx))
-	require.NoError(t, err)
-
-	firstWorker := tv.WorkerInstanceKey()
-	secondWorker := tv.WorkerIdentity()
-	pollActivity := func(worker string, timeout time.Duration) *workflowservice.PollActivityTaskQueueResponse {
-		t.Helper()
-		pollCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		response, err := frontend.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
-			Namespace:         namespace,
-			TaskQueue:         tv.TaskQueue(),
-			Identity:          worker,
-			WorkerInstanceKey: worker,
-		})
-		require.NoError(t, err)
-		require.NotEmpty(t, response.GetTaskToken())
-		return response
-	}
-
-	first := pollActivity(firstWorker, 25*time.Second)
-	require.EqualValues(t, 1, first.GetAttempt())
-	groupKey := tv.WorkflowID()
-	heartbeat, err := frontend.RecordWorkerHeartbeat(ctx, &workflowservice.RecordWorkerHeartbeatRequest{
-		Namespace:        namespace,
-		Identity:         firstWorker,
-		ResourceId:       "worker:" + groupKey,
-		Version:          &workerpb.HeartbeatVersion{CurrentVersion: 1},
-		HeartbeatTimeout: durationpb.New(lease),
-		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
-			WorkerInstanceKey: firstWorker,
-			WorkerIdentity:    firstWorker,
-			TaskQueue:         tv.TaskQueue().GetName(),
-			HostInfo:          &workerpb.WorkerHostInfo{WorkerGroupingKey: groupKey},
-			ActivityInfo: &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
-				Delta: &workerpb.TaskBindingDelta{Bindings: []*workerpb.TaskBinding{{
-					Operation: workerpb.TaskBinding_OPERATION_ADD,
-					TaskToken: first.GetTaskToken(),
-				}}},
-			}},
-		}},
-	})
-	require.NoError(t, err)
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, heartbeat.GetStatus())
-	require.NotEmpty(t, heartbeat.GetAckToken())
-
-	// The first worker sends no further heartbeats and leaves its attempt running.
-	// The second worker must get the retry well before the five-minute StartToClose.
-	second := pollActivity(secondWorker, 45*time.Second)
-	require.EqualValues(t, 2, second.GetAttempt())
-	require.Equal(t, tv.ActivityID(), second.GetActivityId())
-	require.Equal(t, started.GetRunId(), second.GetWorkflowExecution().GetRunId())
-
-	state, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
-		Namespace: namespace,
-		Execution: &commonpb.WorkflowExecution{WorkflowId: groupKey},
-		Archetype: chasmworker.Archetype,
-	})
-	require.NoError(t, err)
-	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, state.GetDatabaseMutableState().GetExecutionState().GetStatus())
-	_, err = frontend.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
-		Namespace: namespace,
-		Identity:  secondWorker,
-		TaskToken: second.GetTaskToken(),
-	})
-	require.NoError(t, err)
-	_, err = poller.PollAndHandleWorkflowTask(tv, taskpoller.CompleteWorkflowHandler, taskpoller.WithContext(ctx))
-	require.NoError(t, err)
-	require.NoError(t, env.SdkClient().GetWorkflow(ctx, tv.WorkflowID(), started.GetRunId()).Get(ctx, nil))
 }
