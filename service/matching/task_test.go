@@ -67,6 +67,34 @@ func TestTaskFinishResult(t *testing.T) {
 	require.True(t, tokenAvailable())
 }
 
+func TestTaskFinishAfterAnsweringCaller(t *testing.T) {
+	t.Parallel()
+
+	answerErr := errors.New("start timed out")
+	for _, tc := range []struct {
+		name           string
+		outcome        error
+		tokenAvailable bool
+	}{
+		{name: "Started"},
+		{name: "StartFailed", outcome: errors.New("start failed"), tokenAvailable: true},
+		{name: "Dropped", outcome: dropReasonInvalid, tokenAvailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, tokenAvailable := newTaskWithRateLimitToken(t)
+			task.answerCaller(answerErr)
+			got, ok := task.getResponse()
+			require.True(t, ok)
+			require.Equal(t, taskResponse{startErr: answerErr}, got)
+			require.False(t, tokenAvailable(), "the token was returned before the outcome was known")
+
+			task.finish(tc.outcome)
+			require.Empty(t, task.responseC, "the caller got a second answer")
+			require.Equal(t, tc.tokenAvailable, tokenAvailable())
+		})
+	}
+}
+
 func newTaskWithRateLimitToken(t *testing.T) (*internalTask, func() bool) {
 	t.Helper()
 	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))

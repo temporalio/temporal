@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -787,28 +788,7 @@ func (s *matchingEngineSuite) testFailAddTaskWithHistoryError(
 		}
 	})
 
-	// Wait until the poller is actually blocked in the matcher, ready for a sync match.
-	pollerReady := func() bool {
-		for _, p := range s.matchingEngine.getTaskQueuePartitions(10) {
-			pm, ok := p.(*taskQueuePartitionManagerImpl)
-			if !ok {
-				continue
-			}
-			pq, err := pm.defaultQueueFuture.GetIfReady()
-			if err != nil || pq == nil {
-				continue
-			}
-			pqImpl, ok := pq.(*physicalTaskQueueManagerImpl)
-			if !ok {
-				continue
-			}
-			if pqImpl.matcher.HasWaitingPoller() {
-				return true
-			}
-		}
-		return false
-	}
-	await.RequireTrue(s.T(), pollerReady, awaitQuickly)
+	s.awaitWaitingPoller()
 
 	recordWorkflowTaskStartedResponse := &historyservice.RecordWorkflowTaskStartedResponse{
 		PreviousStartedEventId:     scheduledEventID,
@@ -840,6 +820,198 @@ func (s *matchingEngineSuite) testFailAddTaskWithHistoryError(
 		s.NoError(err)
 	}
 	wg.Wait()
+}
+
+// awaitWaitingPoller waits until a poller is blocked in the matcher, ready for a sync match.
+func (s *matchingEngineSuite) awaitWaitingPoller() {
+	s.T().Helper()
+	await.RequireTrue(s.T(), func() bool {
+		for _, p := range s.matchingEngine.getTaskQueuePartitions(10) {
+			pm, ok := p.(*taskQueuePartitionManagerImpl)
+			if !ok {
+				continue
+			}
+			pq, err := pm.defaultQueueFuture.GetIfReady()
+			if err != nil || pq == nil {
+				continue
+			}
+			pqImpl, ok := pq.(*physicalTaskQueueManagerImpl)
+			if !ok {
+				continue
+			}
+			if pqImpl.matcher.HasWaitingPoller() {
+				return true
+			}
+		}
+		return false
+	}, awaitQuickly)
+}
+
+func (s *matchingEngineSuite) TestSyncMatchDeliversWorkflowTaskStartedAfterTimeout() {
+	s.testSyncMatchDeliversStartedWorkflowTask(false)
+}
+
+func (s *matchingEngineSuite) TestSyncMatchDeliversWorkflowTaskAfterLostStartedResponse() {
+	s.testSyncMatchDeliversStartedWorkflowTask(true)
+}
+
+// History saves the workflow task start, but its response takes longer than a sync match may wait, or never arrives.
+// The caller must still get its answer in time, and the worker must still get the task, because no other poll can
+// start it anymore.
+func (s *matchingEngineSuite) testSyncMatchDeliversStartedWorkflowTask(firstResponseLost bool) {
+	tv := testvars.New(s.T())
+	s.matchingEngine.config.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(5 * time.Second)
+
+	sendStartedResponse := make(chan struct{})
+	var startedRequestID atomic.Pointer[string]
+	s.mockHistoryClient.EXPECT().
+		RecordWorkflowTaskStarted(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, req *historyservice.RecordWorkflowTaskStartedRequest, _ ...any) (*historyservice.RecordWorkflowTaskStartedResponse, error) {
+			requestID := req.GetRequestId()
+			first := startedRequestID.CompareAndSwap(nil, &requestID)
+			if *startedRequestID.Load() != requestID {
+				return nil, serviceerrors.NewTaskAlreadyStarted("Workflow")
+			}
+			sendResponse := sendStartedResponse
+			if first && firstResponseLost {
+				sendResponse = nil
+			}
+			select {
+			case <-sendResponse:
+				return &historyservice.RecordWorkflowTaskStartedResponse{
+					ScheduledEventId:           req.GetScheduledEventId(),
+					StartedEventId:             req.GetScheduledEventId() + 1,
+					Attempt:                    1,
+					WorkflowExecutionTaskQueue: tv.TaskQueue(),
+					History:                    &historypb.History{},
+				}, nil
+			case <-ctx.Done():
+				return nil, serviceerror.NewDeadlineExceeded(ctx.Err().Error())
+			}
+		}).
+		AnyTimes()
+
+	type pollResult struct {
+		resp *matchingservice.PollWorkflowTaskQueueResponseWithRawHistory
+		err  error
+	}
+	pollResults := make(chan pollResult, 1)
+	go func() {
+		resp, err := s.matchingEngine.PollWorkflowTaskQueue(context.Background(), &matchingservice.PollWorkflowTaskQueueRequest{
+			NamespaceId: s.ns.ID().String(),
+			PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
+				TaskQueue: tv.TaskQueue(),
+				Identity:  tv.WorkerIdentity(),
+			},
+		}, metrics.NoopMetricsHandler)
+		pollResults <- pollResult{resp: resp, err: err}
+	}()
+	s.awaitWaitingPoller()
+
+	_, syncMatch, err := s.matchingEngine.AddWorkflowTask(context.Background(), &matchingservice.AddWorkflowTaskRequest{
+		NamespaceId:            s.ns.ID().String(),
+		Execution:              tv.WorkflowExecution(),
+		ScheduledEventId:       2,
+		TaskQueue:              tv.TaskQueue(),
+		ScheduleToStartTimeout: durationpb.New(100 * time.Second),
+	})
+	s.True(syncMatch)
+	s.True(common.IsContextDeadlineExceededErr(err), "expected a deadline error, got %v", err)
+
+	close(sendStartedResponse)
+	result := await.Rcv(s.T(), pollResults)
+	s.NoError(result.err)
+	s.Equal(tv.WorkflowID(), result.resp.GetWorkflowExecution().GetWorkflowId(), "the worker did not get the started task")
+}
+
+func TestRecordBacklogTaskStarted(t *testing.T) {
+	t.Parallel()
+
+	const never = time.Hour
+	type reply struct {
+		after time.Duration
+		err   error
+	}
+	unavailable := serviceerror.NewUnavailable("unavailable")
+	alreadyStarted := serviceerrors.NewTaskAlreadyStarted("Activity")
+	for _, tc := range []struct {
+		name        string
+		replies     []reply // of the first and the second call
+		pollTimeout time.Duration
+		noRetry     bool
+		wantCall    int // the call that delivers the task, 0 for none
+		wantErr     error
+		wantCalls   int
+		wantAfter   time.Duration
+	}{
+		{name: "InTime", replies: []reply{{after: 900 * time.Millisecond}}, wantCall: 1, wantCalls: 1, wantAfter: 900 * time.Millisecond},
+		{name: "FailsInTime", replies: []reply{{err: alreadyStarted}}, wantErr: alreadyStarted, wantCalls: 1},
+		{name: "FirstLost", replies: []reply{{after: never}, {}}, wantCall: 2, wantCalls: 2, wantAfter: time.Second},
+		{name: "FirstSlow", replies: []reply{{after: 9 * time.Second}, {after: never}}, wantCall: 1, wantCalls: 2, wantAfter: 9 * time.Second},
+		{name: "SecondFailsFirstSlow", replies: []reply{{after: 3 * time.Second}, {err: unavailable}}, wantCall: 1, wantCalls: 2, wantAfter: 3 * time.Second},
+		{name: "FirstLostNoRetry", replies: []reply{{after: never}}, noRetry: true, wantErr: context.DeadlineExceeded, wantCalls: 1, wantAfter: 10 * time.Second},
+		{name: "BothLost", replies: []reply{{after: never}, {after: never}}, wantErr: context.DeadlineExceeded, wantCalls: 2, wantAfter: 11 * time.Second},
+		{name: "FirstLostSecondFails", replies: []reply{{after: never}, {err: alreadyStarted}}, wantErr: alreadyStarted, wantCalls: 2, wantAfter: 10 * time.Second},
+		{name: "PollEnds", replies: []reply{{after: never}, {after: never}}, pollTimeout: 2 * time.Second, wantErr: context.DeadlineExceeded, wantCalls: 2, wantAfter: 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), cmp.Or(tc.pollTimeout, time.Minute))
+				defer cancel()
+				var calls atomic.Int32
+				start := time.Now()
+				retryDelay := time.Second
+				if tc.noRetry {
+					retryDelay = 0
+				}
+				got, err := recordBacklogTaskStarted(ctx, log.NewNoopLogger(), retryDelay, func(ctx context.Context) (int, error) {
+					call := int(calls.Add(1))
+					reply := tc.replies[call-1]
+					select {
+					case <-time.After(reply.after):
+						return call, reply.err
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+				})
+				require.Equal(t, tc.wantAfter, time.Since(start))
+				require.Equal(t, tc.wantCalls, int(calls.Load()))
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.wantErr == nil {
+					require.Equal(t, tc.wantCall, got)
+				}
+			})
+		})
+	}
+}
+
+// A panic in a call must not end the process, and the error must not be one that makes the poll drop the task.
+func TestRecordBacklogTaskStartedPanic(t *testing.T) {
+	t.Parallel()
+
+	t.Run("First", func(t *testing.T) {
+		_, err := recordBacklogTaskStarted(t.Context(), log.NewNoopLogger(), time.Hour, func(context.Context) (int, error) {
+			panic("first call")
+		})
+		var unavailable *serviceerror.Unavailable
+		require.ErrorAs(t, err, &unavailable)
+	})
+	t.Run("SecondWhileFirstIsSlow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			got, err := recordBacklogTaskStarted(t.Context(), log.NewNoopLogger(), time.Second, func(context.Context) (int32, error) {
+				call := calls.Add(1)
+				if call == 2 {
+					panic("second call")
+				}
+				<-time.After(3 * time.Second)
+				return call, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, int32(1), got)
+			require.Equal(t, int32(2), calls.Load())
+		})
+	})
 }
 
 func (s *matchingEngineSuite) TestPollWorkflowTaskQueues() {

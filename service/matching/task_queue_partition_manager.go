@@ -454,6 +454,9 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 // sendLimiterHintsTrailer passes flow control hints for a forwarded task back to the partition
 // that forwarded it. Call only after TrySyncMatch returns, when nothing else is using task.fcTx.
 func (pm *taskQueuePartitionManagerImpl) sendLimiterHintsTrailer(ctx context.Context, task *internalTask) {
+	if task.callerAnswered {
+		return // the poller is still using task.fcTx
+	}
 	if err := setLimiterHintsTrailer(ctx, task.fcTx.Hints()); err != nil {
 		pm.throttledLogger.Debug("error setting limiter hints trailer", tag.Error(err))
 	}
