@@ -10645,14 +10645,11 @@ func (x *OrphanedChildReplacementInfo) GetParentCurrentVersionHistoryItems() []*
 }
 
 type RescheduleActivityTasksRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Namespace shared by all activity task tokens in this request.
-	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	// Serialized workflow activity task tokens. A request may contain up to 100 tokens, all for workflows on shard_id.
-	TaskTokens [][]byte `protobuf:"bytes,2,rep,name=task_tokens,json=taskTokens,proto3" json:"task_tokens,omitempty"`
-	// Shard that owns every workflow in task_tokens. Like AddTasks, a request covers one shard so that it can be routed
-	// without fanning out.
-	ShardId       int32 `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	NamespaceId string                 `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// Activity task tokens, at most 100, all in namespace_id and on shard_id.
+	TaskTokens    [][]byte `protobuf:"bytes,2,rep,name=task_tokens,json=taskTokens,proto3" json:"task_tokens,omitempty"`
+	ShardId       int32    `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10710,8 +10707,7 @@ func (x *RescheduleActivityTasksRequest) GetShardId() int32 {
 
 type RescheduleActivityTasksResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Tokens from the request whose attempts were not rescheduled because of an error that may be transient, such as a
-	// busy workflow. The caller can retry them.
+	// Tokens that hit a possibly transient error and can be retried.
 	FailedTaskTokens [][]byte `protobuf:"bytes,1,rep,name=failed_task_tokens,json=failedTaskTokens,proto3" json:"failed_task_tokens,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

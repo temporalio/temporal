@@ -389,9 +389,8 @@ type HistoryServiceClient interface {
 	// CancelNexusOperation cancels a Nexus operation on the __temporal_system endpoint.
 	CancelNexusOperation(ctx context.Context, in *CancelNexusOperationRequest, opts ...grpc.CallOption) (*CancelNexusOperationResponse, error)
 	PollWorkflowExecutionTimeSkipping(ctx context.Context, in *PollWorkflowExecutionTimeSkippingRequest, opts ...grpc.CallOption) (*PollWorkflowExecutionTimeSkippingResponse, error)
-	// RescheduleActivityTasks reschedules workflow and standalone activity attempts after their worker's lease expires.
-	// Each attempt counts as a heartbeat timeout: it uses the retry policy, and an activity with no retries left times
-	// out. Stale attempts are ignored. A failed request may have rescheduled some attempts and can be retried.
+	// RescheduleActivityTasks handles each activity attempt as a heartbeat timeout. Attempts that already ended are
+	// skipped, so a failed request can be retried.
 	RescheduleActivityTasks(ctx context.Context, in *RescheduleActivityTasksRequest, opts ...grpc.CallOption) (*RescheduleActivityTasksResponse, error)
 }
 
@@ -1432,9 +1431,8 @@ type HistoryServiceServer interface {
 	// CancelNexusOperation cancels a Nexus operation on the __temporal_system endpoint.
 	CancelNexusOperation(context.Context, *CancelNexusOperationRequest) (*CancelNexusOperationResponse, error)
 	PollWorkflowExecutionTimeSkipping(context.Context, *PollWorkflowExecutionTimeSkippingRequest) (*PollWorkflowExecutionTimeSkippingResponse, error)
-	// RescheduleActivityTasks reschedules workflow and standalone activity attempts after their worker's lease expires.
-	// Each attempt counts as a heartbeat timeout: it uses the retry policy, and an activity with no retries left times
-	// out. Stale attempts are ignored. A failed request may have rescheduled some attempts and can be retried.
+	// RescheduleActivityTasks handles each activity attempt as a heartbeat timeout. Attempts that already ended are
+	// skipped, so a failed request can be retried.
 	RescheduleActivityTasks(context.Context, *RescheduleActivityTasksRequest) (*RescheduleActivityTasksResponse, error)
 	mustEmbedUnimplementedHistoryServiceServer()
 }

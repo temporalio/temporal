@@ -76,11 +76,10 @@ func TestRescheduleActivityTasks(t *testing.T) {
 		err    error
 	}
 	for _, tc := range []struct {
-		name          string
-		tokens        [][]byte
-		shardID       int32
-		workflowCalls []workflowCall
-		// standaloneErrs holds the result of each standalone activity, in request order.
+		name           string
+		tokens         [][]byte
+		shardID        int32
+		workflowCalls  []workflowCall
 		standaloneErrs []error
 		failed         [][]byte
 		err            error
@@ -184,7 +183,7 @@ func TestRescheduleActivityTasks(t *testing.T) {
 						}))
 				}
 			}
-			// Each workflow's attempts are rescheduled first, then each standalone activity's.
+			// Workflows first, then standalone activities.
 			gomock.InOrder(calls...)
 
 			shardID := tc.shardID

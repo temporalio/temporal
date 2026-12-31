@@ -417,11 +417,7 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 	return response, nil
 }
 
-// RescheduleActivityTasks reschedules activity attempts after their worker's lease expires.
-// Each attempt counts as a heartbeat timeout: it uses the retry policy, and an activity with no retries left times out.
-// Each workflow's attempts are rescheduled in one update, and each standalone activity's attempt on its own.
-// Like AddTasks, the request covers one shard and is rejected if any token is invalid or on another shard.
-// Attempts that fail to reschedule are returned in the response so that the caller can retry them.
+// RescheduleActivityTasks updates each workflow once, and each standalone activity separately.
 func (h *Handler) RescheduleActivityTasks(
 	ctx context.Context,
 	request *historyservice.RescheduleActivityTasksRequest,
@@ -448,7 +444,6 @@ func (h *Handler) RescheduleActivityTasks(
 	}
 	response := &historyservice.RescheduleActivityTasksResponse{}
 	workflows, standalone := groupRescheduleTokens(tokens)
-	// reschedule calls fn for the attempts at indexes and records them in the response if they may be retried.
 	reschedule := func(indexes []int, fn func() error) error {
 		err := fn()
 		failed, requestErr := rescheduleResult(ctx, err)
@@ -491,7 +486,6 @@ func (h *Handler) RescheduleActivityTasks(
 	return response, nil
 }
 
-// validateRescheduleShard checks that the execution of every token is on shardID.
 func (h *Handler) validateRescheduleShard(namespaceID namespace.ID, shardID int32, tokens []*tokenspb.Task) error {
 	for i, token := range tokens {
 		if tokenShardID := h.config.GetShardID(namespaceID, tasktoken.BusinessID(token)); tokenShardID != shardID {
@@ -502,8 +496,8 @@ func (h *Handler) validateRescheduleShard(namespaceID namespace.ID, shardID int3
 	return nil
 }
 
-// groupRescheduleTokens returns the indexes of the workflow activity tokens grouped by workflow execution, in the
-// order each execution first appears, and the indexes of the standalone activity tokens.
+// groupRescheduleTokens groups workflow token indexes by execution, in first-seen order, and returns standalone token
+// indexes separately.
 func groupRescheduleTokens(tokens []*tokenspb.Task) (workflows [][]int, standalone []int) {
 	type executionKey struct{ workflowID, runID string }
 	groupIndex := make(map[executionKey]int)
@@ -524,9 +518,7 @@ func groupRescheduleTokens(tokens []*tokenspb.Task) (workflows [][]int, standalo
 	return workflows, standalone
 }
 
-// rescheduleResult classifies the error from rescheduling one activity attempt. The attempt is skipped if it
-// already ended, and reported as failed so that the caller can retry it if the error may be transient. requestErr is
-// set when the remaining attempts would fail the same way, such as when this host no longer owns the shard.
+// rescheduleResult reports whether an attempt can be retried, or the whole request should fail, as on a lost shard.
 func rescheduleResult(ctx context.Context, err error) (failed bool, requestErr error) {
 	if err == nil {
 		return false, nil
@@ -540,7 +532,7 @@ func rescheduleResult(ctx context.Context, err error) (failed bool, requestErr e
 	if _, ok := errors.AsType[*serviceerrors.ShardOwnershipLost](err); ok {
 		return false, err
 	}
-	// The attempt already ended, or its workflow or namespace is gone.
+	// The attempt already ended, or its execution is gone.
 	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 		return false, nil
 	}

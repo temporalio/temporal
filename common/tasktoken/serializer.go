@@ -10,7 +10,7 @@ import (
 
 type Serializer struct{}
 
-// MaxRescheduleActivityTaskTokens is the maximum batch size for HistoryService.RescheduleActivityTasks.
+// MaxRescheduleActivityTaskTokens limits the tokens in one RescheduleActivityTasks request.
 const MaxRescheduleActivityTaskTokens = 100
 
 // NewSerializer creates a new instance of Serializer
@@ -31,7 +31,7 @@ func (s *Serializer) Deserialize(data []byte) (*tokenspb.Task, error) {
 	return taskToken, err
 }
 
-// DeserializeRescheduleActivityTaskTokens validates the entire batch before it is applied.
+// DeserializeRescheduleActivityTaskTokens deserializes and validates a request's tokens.
 func (s *Serializer) DeserializeRescheduleActivityTaskTokens(namespaceID string, taskTokens [][]byte) ([]*tokenspb.Task, error) {
 	if namespaceID == "" {
 		return nil, serviceerror.NewInvalidArgument("Namespace ID is required")
@@ -51,8 +51,7 @@ func (s *Serializer) DeserializeRescheduleActivityTaskTokens(namespaceID string,
 	return tokens, nil
 }
 
-// DeserializeRescheduleActivityTaskToken returns the workflow or standalone activity task token in data. It fails if
-// data is malformed, belongs to another namespace, or is not an activity task token.
+// DeserializeRescheduleActivityTaskToken deserializes and validates one activity task token.
 func (s *Serializer) DeserializeRescheduleActivityTaskToken(namespaceID string, data []byte) (*tokenspb.Task, error) {
 	token, err := s.Deserialize(data)
 	if err != nil {
@@ -80,9 +79,7 @@ func (s *Serializer) DeserializeRescheduleActivityTaskToken(namespaceID string, 
 	return token, nil
 }
 
-// BusinessID returns the ID that History uses to find the shard of an activity task token's execution: the workflow
-// ID for a workflow activity, or the activity's business ID for a standalone activity. It returns "" if the
-// standalone activity's component reference is malformed.
+// BusinessID returns the ID that determines the token's shard: the workflow ID, or a standalone activity's business ID.
 func BusinessID(token *tokenspb.Task) string {
 	if len(token.GetComponentRef()) == 0 {
 		return token.GetWorkflowId()

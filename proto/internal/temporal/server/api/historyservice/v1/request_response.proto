@@ -1506,17 +1506,13 @@ message OrphanedChildReplacementInfo {
 message RescheduleActivityTasksRequest {
   option (routing).shard_id = "shard_id";
 
-  // Namespace shared by all activity task tokens in this request.
   string namespace_id = 1;
-  // Serialized workflow activity task tokens. A request may contain up to 100 tokens, all for workflows on shard_id.
+  // Activity task tokens, at most 100, all in namespace_id and on shard_id.
   repeated bytes task_tokens = 2;
-  // Shard that owns every workflow in task_tokens. Like AddTasks, a request covers one shard so that it can be routed
-  // without fanning out.
   int32 shard_id = 3;
 }
 
 message RescheduleActivityTasksResponse {
-  // Tokens from the request whose attempts were not rescheduled because of an error that may be transient, such as a
-  // busy workflow. The caller can retry them.
+  // Tokens that hit a possibly transient error and can be retried.
   repeated bytes failed_task_tokens = 1;
 }
