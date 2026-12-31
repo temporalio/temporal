@@ -612,9 +612,8 @@ func ValidateAndNormalizeUpdateActivityExecutionOptionsRequest(
 		return serviceerror.NewInvalidArgument("UpdateMask must specify at least one path")
 	}
 	for _, path := range req.GetUpdateMask().GetPaths() {
-		jsonPath := strings.Join(util.ConvertPathToCamel(path), ".")
-		if _, ok := supportedActivityOptionsUpdatePaths[jsonPath]; !ok {
-			return serviceerror.NewInvalidArgumentf("unsupported update_mask path: %q", path)
+		if err := ValidateUpdatePath(path); err != nil {
+			return err
 		}
 	}
 
@@ -1153,4 +1152,14 @@ func capActivityTimeouts(options *activitypb.ActivityOptions, maxTimeout *durati
 			*timeout = capPositive(*timeout, maxTimeout)
 		}
 	}
+}
+
+// ValidateUpdatePath checks an activity options field mask path in snake_case or camelCase.
+func ValidateUpdatePath(path string) error {
+	jsonPath := strings.Join(util.ConvertPathToCamel(path), ".")
+	if _, ok := supportedActivityOptionsUpdatePaths[jsonPath]; !ok {
+		return serviceerror.NewInvalidArgumentf("unsupported update_mask path: %q", path)
+	}
+
+	return nil
 }
