@@ -51,9 +51,17 @@ func (m *SqlStore) Close() {
 }
 
 func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sqlplugin.Tx) error) error {
+	// Restrict the classification to AddHistoryTasks on MySQL. Other
+	// persistence operations can have side effects outside this transaction.
+	markNotCommitted := func(err error) error {
+		if operation == "AddHistoryTasks" && m.DB.PluginName() == sqlplugin.PluginNameMySQL {
+			return persistence.MarkTaskWriteNotCommitted(err)
+		}
+		return err
+	}
 	tx, err := m.DB.BeginTx(ctx)
 	if err != nil {
-		return convertSQLError(operation, "failed to start transaction", err)
+		return markNotCommitted(convertSQLError(operation, "failed to start transaction", err))
 	}
 	err = f(tx)
 	if err != nil {
@@ -70,10 +78,13 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
 			*persistence.ShardOwnershipLostError,
 			*serviceerror.Unavailable,
 			*serviceerror.NotFound:
-			return err
 		default:
-			return convertSQLError(operation, "", err)
+			err = convertSQLError(operation, "", err)
 		}
+		if rollBackErr == nil {
+			return markNotCommitted(err)
+		}
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return convertSQLError(operation, "failed to commit transaction", err)

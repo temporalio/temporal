@@ -335,11 +335,29 @@ func (p *executionRetryablePersistenceClient) AddHistoryTasks(
 	ctx context.Context,
 	request *AddHistoryTasksRequest,
 ) error {
+	var earlierUncertain bool
 	op := func(ctx context.Context) error {
-		return p.persistence.AddHistoryTasks(ctx, request)
+		err := p.persistence.AddHistoryTasks(ctx, request)
+		if _, ok := err.(*TaskWriteNotCommittedError); ok {
+			// A later confirmed rollback cannot establish the outcome of an
+			// earlier attempt. Retain the original conservative error in that case.
+			if earlierUncertain {
+				return UnwrapTaskWriteNotCommitted(err)
+			}
+			return err
+		}
+		if err != nil && OperationPossiblySucceeded(err) {
+			earlierUncertain = true
+		}
+		return err
 	}
-
-	return backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	isRetryable := p.isRetryable
+	if isRetryable != nil {
+		isRetryable = func(err error) bool {
+			return p.isRetryable(UnwrapTaskWriteNotCommitted(err))
+		}
+	}
+	return backoff.ThrottleRetryContext(ctx, op, p.policy, isRetryable)
 }
 
 func (p *executionRetryablePersistenceClient) GetHistoryTasks(

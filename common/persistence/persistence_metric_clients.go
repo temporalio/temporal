@@ -404,13 +404,14 @@ func (p *executionPersistenceClient) AddHistoryTasks(
 	caller := headers.GetCallerInfo(ctx).CallerName
 	startTime := time.Now().UTC()
 	defer func() {
-		p.healthSignals.Record(request.ShardID, time.Since(startTime), retErr)
+		metricErr := UnwrapTaskWriteNotCommitted(retErr)
+		p.healthSignals.Record(request.ShardID, time.Since(startTime), metricErr)
 		var workflowID, runID string
 		if request != nil {
 			workflowID = request.WorkflowID
 		}
-		p.recordRequestMetrics(metrics.PersistenceAddTasksScope, caller, time.Since(startTime), retErr)
-		p.recordDataLossMetrics(metrics.PersistenceAddTasksScope, caller, retErr, workflowID, runID)
+		p.recordRequestMetrics(metrics.PersistenceAddTasksScope, caller, time.Since(startTime), metricErr)
+		p.recordDataLossMetrics(metrics.PersistenceAddTasksScope, caller, metricErr, workflowID, runID)
 	}()
 	return p.persistence.AddHistoryTasks(ctx, request)
 }

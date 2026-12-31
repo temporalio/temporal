@@ -13,6 +13,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
@@ -193,6 +194,33 @@ func (s *contextSuite) TestAddTasks_Success() {
 
 	err := s.mockShard.AddTasks(context.Background(), addTasksRequest)
 	s.NoError(err)
+}
+
+func (s *contextSuite) TestAddTasks_ConfirmedRollback() {
+	ctx := s.T().Context()
+	request := &persistence.AddHistoryTasksRequest{
+		ShardID:     s.mockShard.GetShardID(),
+		NamespaceID: tests.NamespaceID.String(),
+		WorkflowID:  tests.WorkflowID,
+		ArchetypeID: chasm.WorkflowArchetypeID,
+		Tasks: map[tasks.Category][]tasks.Task{
+			tasks.CategoryTransfer: {&tasks.ActivityTask{}},
+		},
+	}
+	before := s.mockShard.GetRangeID()
+	unavailable := serviceerror.NewUnavailable("statement timeout")
+	s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), request).
+		Return(persistence.MarkTaskWriteNotCommitted(unavailable))
+
+	err := s.mockShard.AddTasks(ctx, request)
+	s.Same(unavailable, err)
+	s.NoError(s.mockShard.errorByState())
+	s.Equal(before, s.mockShard.GetRangeID())
+
+	// The confirmed failure must not prevent a subsequent write.
+	s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), request).Return(nil)
+	s.mockHistoryEngine.EXPECT().NotifyNewTasks(request.Tasks)
+	s.NoError(s.mockShard.AddTasks(ctx, request))
 }
 
 func (s *contextSuite) TestDeleteWorkflowExecution_Success() {
