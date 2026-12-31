@@ -1207,7 +1207,7 @@ pollLoop:
 			requestClone = common.CloneProto(request)
 			requestClone.WorkerVersionCapabilities.BuildId = ""
 		}
-		resp, err := e.recordWorkflowTaskStarted(ctx, requestClone, task)
+		resp, err := e.recordWorkflowTaskStarted(ctx, requestClone, task, partition)
 		if err != nil {
 			switch err := err.(type) {
 			case *serviceerror.Internal:
@@ -1462,7 +1462,7 @@ pollLoop:
 			requestClone = common.CloneProto(request)
 			requestClone.WorkerVersionCapabilities.BuildId = ""
 		}
-		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task, task.fcTx.LimiterRefs())
+		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task, partition, task.fcTx.LimiterRefs())
 		if err != nil {
 			task.fcTx.Rollback(ctx)
 
@@ -4282,6 +4282,7 @@ func (e *matchingEngineImpl) recordWorkflowTaskStarted(
 	ctx context.Context,
 	pollReq *workflowservice.PollWorkflowTaskQueueRequest,
 	task *internalTask,
+	partition tqid.Partition,
 ) (*historyservice.RecordWorkflowTaskStartedResponse, error) {
 
 	metrics.OperationCounter.With(e.metricsHandler).Record(
@@ -4302,9 +4303,6 @@ func (e *matchingEngineImpl) recordWorkflowTaskStarted(
 		}
 	}
 
-	ctx, cancel := newRecordTaskStartedContext(ctx, task)
-	defer cancel()
-
 	sentTargetVersion := worker_versioning.ExternalWorkerDeploymentVersionFromVersion(task.targetWorkerDeploymentVersion)
 
 	recordStartedRequest := &historyservice.RecordWorkflowTaskStartedRequest{
@@ -4323,7 +4321,10 @@ func (e *matchingEngineImpl) recordWorkflowTaskStarted(
 		TargetDeploymentVersion:    sentTargetVersion,
 	}
 
-	resp, err := e.historyClient.RecordWorkflowTaskStarted(ctx, recordStartedRequest)
+	retryDelay := e.config.RecordTaskStartedRetryDelay(pollReq.GetNamespace(), partition.TaskQueue().Name(), enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	resp, err := recordTaskStarted(ctx, e.logger, task, retryDelay, func(ctx context.Context) (*historyservice.RecordWorkflowTaskStartedResponse, error) {
+		return e.historyClient.RecordWorkflowTaskStarted(ctx, recordStartedRequest)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -4363,6 +4364,7 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 	ctx context.Context,
 	pollReq *workflowservice.PollActivityTaskQueueRequest,
 	task *internalTask,
+	partition tqid.Partition,
 	limiters []*taskqueuespb.LimiterRef,
 ) (*historyservice.RecordActivityTaskStartedResponse, error) {
 	metrics.OperationCounter.With(e.metricsHandler).Record(
@@ -4383,9 +4385,6 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 		}
 	}
 
-	ctx, cancel := newRecordTaskStartedContext(ctx, task)
-	defer cancel()
-
 	recordStartedRequest := &historyservice.RecordActivityTaskStartedRequest{
 		NamespaceId:         task.event.Data.GetNamespaceId(),
 		WorkflowExecution:   task.workflowExecution(),
@@ -4403,7 +4402,92 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 		Limiters:                   limiters,
 	}
 
-	return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
+	retryDelay := e.config.RecordTaskStartedRetryDelay(pollReq.GetNamespace(), partition.TaskQueue().Name(), enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	return recordTaskStarted(ctx, e.logger, task, retryDelay, func(ctx context.Context) (*historyservice.RecordActivityTaskStartedResponse, error) {
+		return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
+	})
+}
+
+// recordTaskStarted calls record, and calls it once more if the first call takes too long. Both calls must send the same
+// request ID, because History returns a started task only for the request ID that started it. The caller of a sync match
+// (history transfer queue) can't wait for the second call, so it gets its answer first.
+func recordTaskStarted[T any](
+	ctx context.Context,
+	logger log.Logger,
+	task *internalTask,
+	backlogRetryDelay time.Duration,
+	record func(context.Context) (T, error),
+) (T, error) {
+	recordCtx, cancel := newRecordTaskStartedContext(ctx, task)
+	defer cancel()
+	if !task.isSyncMatchTask() {
+		return recordBacklogTaskStarted(recordCtx, logger, backlogRetryDelay, record)
+	}
+	resp, err := record(recordCtx)
+	if common.IsContextDeadlineExceededErr(err) && ctx.Err() == nil {
+		task.answerCaller(err)
+		// Both calls together take no longer than the calls for a backlog task.
+		retryCtx, cancelRetry := context.WithTimeout(ctx, recordTaskStartedDefaultTimeout-recordTaskStartedSyncMatchTimeout)
+		defer cancelRetry()
+		resp, err = record(retryCtx)
+	}
+	return resp, err
+}
+
+// recordBacklogTaskStarted is recordTaskStarted for a task without a waiting caller. The second call starts after
+// retryDelay, or never if retryDelay is 0. It doesn't cancel the first call, because that could interrupt the save in
+// History. History has to acquire the shard again after an interrupted save. Both calls end at the deadline of ctx.
+func recordBacklogTaskStarted[T any](
+	ctx context.Context,
+	logger log.Logger,
+	retryDelay time.Duration,
+	record func(context.Context) (T, error),
+) (T, error) {
+	type result struct {
+		resp T
+		err  error
+	}
+	// Stops the other call once one has returned the task. The start is saved by then, so this can't interrupt the save.
+	ctx, cancelCalls := context.WithCancel(ctx)
+	defer cancelCalls()
+	results := make(chan result, 2)
+	// The handler of the poll only captures panics in its own goroutine. The error must be retryable, because the poll
+	// drops the task after an internal error.
+	recordWithoutPanic := func() (res result) {
+		defer log.CapturePanicWithHook(logger, &res.err, func(err error) {
+			res.err = serviceerror.NewUnavailable(err.Error())
+		})
+		res.resp, res.err = record(ctx)
+		return res
+	}
+	call := func() {
+		results <- recordWithoutPanic()
+	}
+
+	go call()
+	var retry <-chan time.Time // never fires without a delay
+	if retryDelay > 0 {
+		timer := time.NewTimer(retryDelay)
+		defer timer.Stop()
+		retry = timer.C
+	}
+	select {
+	case only := <-results:
+		return only.resp, only.err
+	case <-retry:
+	}
+
+	go call()
+	first := <-results
+	if first.err == nil {
+		return first.resp, nil
+	}
+	// The other call can still deliver the task.
+	second := <-results
+	if second.err == nil || common.IsContextDeadlineExceededErr(first.err) {
+		return second.resp, second.err
+	}
+	return first.resp, first.err
 }
 
 // newRecordTaskStartedContext creates a context for recording

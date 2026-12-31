@@ -1549,6 +1549,14 @@ on the append LWT. A value of 0 means always update metadata on every append (pr
 		`MatchingMaxTaskQueueIdleTime is the time after which an idle task queue will be unloaded.
 Note: this should be greater than matching.longPollExpirationInterval and matching.getUserDataLongPollTimeout.`,
 	)
+	MatchingRecordTaskStartedRetryDelay = NewTaskQueueDurationSetting(
+		"matching.recordTaskStartedRetryDelay",
+		3*time.Second,
+		`MatchingRecordTaskStartedRetryDelay is how long matching waits for history to record the start of a backlog task
+before it sends the same request a second time. The first request is not canceled. A shorter delay helps activities with
+a short start-to-close timeout when a response is lost, a longer delay means fewer requests when history is slow.
+Matching waits 10s in total, so zero or 10s and more turn the second request off.`,
+	)
 	MatchingOutstandingTaskAppendsThreshold = NewTaskQueueIntSetting(
 		"matching.outstandingTaskAppendsThreshold",
 		250,

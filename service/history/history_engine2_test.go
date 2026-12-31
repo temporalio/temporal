@@ -1298,7 +1298,6 @@ func (s *engine2Suite) TestRecordActivityTaskStartedDuplicateRequest() {
 	gwmsResponse1 := &persistence.GetWorkflowExecutionResponse{State: ms1}
 
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse1, nil)
-	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(tests.UpdateWorkflowExecutionResponse, nil)
 
 	s.mockEventsCache.EXPECT().GetEvent(
 		gomock.Any(),

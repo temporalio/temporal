@@ -62,6 +62,7 @@ type (
 		// limiters. Used to say which kind of task holds a concurrency slot.
 		queueType        enumspb.TaskQueueType
 		responseC        chan taskResponse // non-nil only where there is a caller waiting for response (sync match)
+		callerAnswered   bool              // the caller got an early answer, see answerCaller
 		backlogCountHint func() int64
 		// forwardInfo contains information about forward source partition and versioning decisions made by it
 		// a parent partition receiving forwarded tasks makes no versioning decisions and only follows what the source
@@ -435,6 +436,13 @@ func (task *internalTask) finish(err error) {
 	}
 }
 
+// answerCaller answers the caller of a sync match task with err before the outcome of the start is known. The poller
+// must still call finish with the outcome. The task keeps its concurrency slot until then.
+func (task *internalTask) answerCaller(err error) {
+	task.callerAnswered = true
+	task.responseC <- taskResponse{startErr: err}
+}
+
 // finishForward must be called after forwarding a task.
 func (task *internalTask) finishForward(forwardRes any, forwardErr error) {
 	// Don't rollback for query or nexus since forwardErr isn't a remote "start" error for those
@@ -451,6 +459,8 @@ func (task *internalTask) finishInternal(res taskResponse) {
 	task.fcTx.Close()
 
 	switch {
+	case task.callerAnswered:
+		// The caller already has its answer.
 	case task.responseC != nil:
 		task.responseC <- res
 	case task.event.completionFunc != nil:
