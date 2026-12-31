@@ -9,45 +9,45 @@ import (
 	"go.temporal.io/server/common/log"
 )
 
-// BenchmarkCollectionConversion compares conversion alone with a warm Collection cache.
+// BenchmarkCollectionConversion compares direct conversion, a forced cache hit, and the setting's configured path.
 // Each input must pass the setting's Validate method before either measurement starts.
 func BenchmarkCollectionConversion(b *testing.B) {
 	integers := []any{
 		int(100), int8(100), int16(100), int32(100), int64(100),
 		uint(100), uint8(100), uint16(100), uint32(100), uint64(100), uintptr(100),
 	}
-	benchmarkCollectionConversion(b, "bool", HistoryTaskDLQEnabled, HistoryTaskDLQEnabled.convert,
+	benchmarkCollectionConversion(b, "bool", HistoryTaskDLQEnabled, HistoryTaskDLQEnabled.conversion,
 		true, "true")
-	benchmarkCollectionConversion(b, "int", HistoryRPS, HistoryRPS.convert, integers...)
-	benchmarkCollectionConversion(b, "float", OperatorRPSRatio, OperatorRPSRatio.convert,
+	benchmarkCollectionConversion(b, "int", HistoryRPS, HistoryRPS.conversion, integers...)
+	benchmarkCollectionConversion(b, "float", OperatorRPSRatio, OperatorRPSRatio.conversion,
 		append([]any{float32(0.25), float64(0.25)}, integers...)...)
-	benchmarkCollectionConversion(b, "duration", VisibilityPersistenceSlowQueryThreshold, VisibilityPersistenceSlowQueryThreshold.convert,
+	benchmarkCollectionConversion(b, "duration", VisibilityPersistenceSlowQueryThreshold, VisibilityPersistenceSlowQueryThreshold.conversion,
 		append([]any{2 * time.Second, "2s", "2", float32(0.25), float64(0.25)}, integers...)...)
-	benchmarkCollectionConversion(b, "string", HistoryArchivalState, HistoryArchivalState.convert, "enabled")
-	benchmarkCollectionConversion(b, "map", TimerProcessorSchedulerActiveRoundRobinWeights, TimerProcessorSchedulerActiveRoundRobinWeights.convert,
+	benchmarkCollectionConversion(b, "string", HistoryArchivalState, HistoryArchivalState.conversion, "enabled")
+	benchmarkCollectionConversion(b, "map", TimerProcessorSchedulerActiveRoundRobinWeights, TimerProcessorSchedulerActiveRoundRobinWeights.conversion,
 		map[string]any{"example": 10})
-	benchmarkCollectionConversion(b, "string_enum", SecondaryVisibilityWritingMode, SecondaryVisibilityWritingMode.convert, "dual")
+	benchmarkCollectionConversion(b, "string_enum", SecondaryVisibilityWritingMode, SecondaryVisibilityWritingMode.conversion, "dual")
 
-	benchmarkCollectionConversion(b, "typed_slice", FrontendAllowedExperiments, FrontendAllowedExperiments.convert,
+	benchmarkCollectionConversion(b, "typed_slice", FrontendAllowedExperiments, FrontendAllowedExperiments.conversion,
 		[]any{"experiment-a", "experiment-b"}, []string{"experiment-a", "experiment-b"})
-	benchmarkCollectionConversion(b, "typed_struct", HistoryHealthSignalPercentileLatencySettings, HistoryHealthSignalPercentileLatencySettings.convert,
+	benchmarkCollectionConversion(b, "typed_struct", HistoryHealthSignalPercentileLatencySettings, HistoryHealthSignalPercentileLatencySettings.conversion,
 		map[string]any{"PercentileSettings": []any{
 			map[string]any{"Percentile": 0.99, "Threshold": "2s", "Enforced": true},
 		}},
 		LatencyHealthChecksPerPercentile{PercentileSettings: []LatencyHealthCheckSettings{
 			{Percentile: 0.99, Threshold: 2 * time.Second, Enforced: true},
 		}})
-	benchmarkCollectionConversion(b, "wildcard_regexp", FrontendHTTPAllowedHosts, FrontendHTTPAllowedHosts.convert,
+	benchmarkCollectionConversion(b, "wildcard_regexp", FrontendHTTPAllowedHosts, FrontendHTTPAllowedHosts.conversion,
 		[]any{"*.example.com", "localhost"}, []string{"*.example.com", "localhost"})
-	benchmarkCollectionConversion(b, "gradual_bool", MatchingEnableFairness, MatchingEnableFairness.convert,
+	benchmarkCollectionConversion(b, "gradual_bool", MatchingEnableFairness, MatchingEnableFairness.conversion,
 		true, map[string]any{"Old": false, "New": true, "Start": "2026-01-01T00:00:00Z", "End": "2026-01-02T00:00:00Z"})
-	benchmarkCollectionConversion(b, "gradual_int", MatchingSpreadRoutingBatchSize, MatchingSpreadRoutingBatchSize.convert,
+	benchmarkCollectionConversion(b, "gradual_int", MatchingSpreadRoutingBatchSize, MatchingSpreadRoutingBatchSize.conversion,
 		100, map[string]any{"Old": 0, "New": 100, "Start": "2026-01-01T00:00:00Z", "End": "2026-01-02T00:00:00Z"})
-	benchmarkCollectionConversion(b, "partition_scaler", MatchingPartitionScaler, MatchingPartitionScaler.convert,
+	benchmarkCollectionConversion(b, "partition_scaler", MatchingPartitionScaler, MatchingPartitionScaler.conversion,
 		map[string]any{"Enabled": true, "Ups": []any{map[string]any{"Window": "2s", "TargetRate": 100}}})
-	benchmarkCollectionConversion(b, "replication_rate_limiter", HistoryReplicationRateLimiter, HistoryReplicationRateLimiter.convert,
+	benchmarkCollectionConversion(b, "replication_rate_limiter", HistoryReplicationRateLimiter, HistoryReplicationRateLimiter.conversion,
 		true, map[string]any{"Enabled": true, "Scope": HistoryReplicationRateLimiterScopeAll})
-	benchmarkCollectionConversion(b, "failpoint_rules", TestingFailpointRules, TestingFailpointRules.convert,
+	benchmarkCollectionConversion(b, "failpoint_rules", TestingFailpointRules, TestingFailpointRules.conversion,
 		map[string]any{"rules": []any{}})
 
 	for _, count := range []int{1, 10} {
@@ -60,7 +60,7 @@ func BenchmarkCollectionConversion(b *testing.B) {
 				"MinDelay":     "2h",
 			}
 		}
-		benchmarkCollectionConversion(b, fmt.Sprintf("dlq_rules_%d", count), HistoryTaskDLQErrorRules, HistoryTaskDLQErrorRules.convert, rules)
+		benchmarkCollectionConversion(b, fmt.Sprintf("dlq_rules_%d", count), HistoryTaskDLQErrorRules, HistoryTaskDLQErrorRules.conversion, rules)
 	}
 }
 
@@ -68,7 +68,7 @@ func benchmarkCollectionConversion[T any](
 	b *testing.B,
 	name string,
 	setting GenericSetting,
-	convert func(any) (T, error),
+	conversion conversion[T],
 	inputs ...any,
 ) {
 	b.Helper()
@@ -79,7 +79,7 @@ func benchmarkCollectionConversion[T any](
 			b.Run("direct", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					if _, err := convert(input); err != nil {
+					if _, err := conversion.convert(input); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -88,12 +88,26 @@ func benchmarkCollectionConversion[T any](
 				collection := NewCollection(nil, log.NewNoopLogger())
 				key := setting.Key()
 				value := &ConstrainedValue{Value: input}
-				_, err := convertWithCache(collection, key, convert, value)
+				_, err := convertWithCache(collection, key, conversion.convert, value)
 				require.NoError(b, err)
 
 				b.ReportAllocs()
 				for b.Loop() {
-					if _, err := convertWithCache(collection, key, convert, value); err != nil {
+					if _, err := convertWithCache(collection, key, conversion.convert, value); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("configured", func(b *testing.B) {
+				collection := NewCollection(nil, log.NewNoopLogger())
+				key := setting.Key()
+				value := &ConstrainedValue{Value: input}
+				_, err := conversion.value(collection, key, value)
+				require.NoError(b, err)
+
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := conversion.value(collection, key, value); err != nil {
 						b.Fatal(err)
 					}
 				}

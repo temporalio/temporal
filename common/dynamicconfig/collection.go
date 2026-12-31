@@ -281,11 +281,11 @@ func matchAndConvert[T any](
 	c *Collection,
 	key Key,
 	def T,
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	precedence []Constraints,
 ) T {
 	cvs := c.client.GetValue(key)
-	v, _ := matchAndConvertCvs(c, key, def, convert, precedence, cvs)
+	v, _ := matchAndConvertCvs(c, key, def, conversion, precedence, cvs)
 	return v
 }
 
@@ -293,7 +293,7 @@ func matchAndConvertCvs[T any](
 	c *Collection,
 	key Key,
 	def T,
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	precedence []Constraints,
 	cvs []ConstrainedValue,
 ) (T, any) {
@@ -303,7 +303,7 @@ func matchAndConvertCvs[T any](
 		return def, usingDefaultValue
 	}
 
-	typedVal, err := convertWithCache(c, key, convert, cvp)
+	typedVal, err := conversion.value(c, key, cvp)
 	if err != nil {
 		// We failed to convert the value to the desired type. Use the default.
 		if c.throttleLog() {
@@ -352,7 +352,7 @@ func findMatchWithConstrainedDefaults[T any](cvs []ConstrainedValue, defaultCVs 
 func findAndResolveWithConstrainedDefaults[T any](
 	c *Collection,
 	key Key,
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	cvs []ConstrainedValue,
 	defaultCVs []TypedConstrainedValue[T],
 	precedence []Constraints,
@@ -371,7 +371,7 @@ func findAndResolveWithConstrainedDefaults[T any](
 		// value was present but constrained default took precedence
 		return defVal, usingDefaultValue // use sentinel since we're using default
 	}
-	typedVal, err := convertWithCache(c, key, convert, cvp)
+	typedVal, err := conversion.value(c, key, cvp)
 	if err != nil {
 		// We failed to convert the value to the desired type. Use the default.
 		if c.throttleLog() {
@@ -386,11 +386,11 @@ func matchAndConvertWithConstrainedDefault[T any](
 	c *Collection,
 	key Key,
 	cdef []TypedConstrainedValue[T],
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	precedence []Constraints,
 ) T {
 	cvs := c.client.GetValue(key)
-	value, _ := findAndResolveWithConstrainedDefaults(c, key, convert, cvs, cdef, precedence)
+	value, _ := findAndResolveWithConstrainedDefaults(c, key, conversion, cvs, cdef, precedence)
 	return value
 }
 
@@ -398,7 +398,7 @@ func subscribe[T any](
 	c *Collection,
 	key Key,
 	def T,
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	prec []Constraints,
 	callback func(T),
 ) (T, func()) {
@@ -408,7 +408,7 @@ func subscribe[T any](
 	// get one value immediately (note that subscriptionLock is held here so we can't race with
 	// an update)
 	cvs := c.client.GetValue(key)
-	init, raw := matchAndConvertCvs(c, key, def, convert, prec, cvs)
+	init, raw := matchAndConvertCvs(c, key, def, conversion, prec, cvs)
 
 	// As a convenience (and for efficiency), you can pass in a nil callback; we just return the
 	// current value and skip the subscription.  The cancellation func returned is also nil.
@@ -441,7 +441,7 @@ func subscribeWithConstrainedDefault[T any](
 	c *Collection,
 	key Key,
 	cdef []TypedConstrainedValue[T],
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	prec []Constraints,
 	callback func(T),
 ) (T, func()) {
@@ -451,7 +451,7 @@ func subscribeWithConstrainedDefault[T any](
 	// get one value immediately (note that subscriptionLock is held here so we can't race with
 	// an update)
 	cvs := c.client.GetValue(key)
-	init, raw := findAndResolveWithConstrainedDefaults(c, key, convert, cvs, cdef, prec)
+	init, raw := findAndResolveWithConstrainedDefaults(c, key, conversion, cvs, cdef, prec)
 
 	// As a convenience (and for efficiency), you can pass in a nil callback; we just return the
 	// current value and skip the subscription. The cancellation func returned is also nil.
@@ -484,7 +484,7 @@ func subscribeWithConstrainedDefault[T any](
 func dispatchUpdate[T any](
 	c *Collection,
 	key Key,
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	sub *subscription[T],
 	cvs []ConstrainedValue,
 ) {
@@ -510,7 +510,7 @@ func dispatchUpdate[T any](
 	if cvp == nil {
 		newVal = sub.def
 	} else {
-		newVal, err = convertWithCache(c, key, convert, cvp)
+		newVal, err = conversion.value(c, key, cvp)
 		if err != nil {
 			// We failed to convert the value to the desired type. Use the default.
 			if c.throttleLog() {
@@ -528,7 +528,7 @@ func dispatchUpdate[T any](
 func dispatchUpdateWithConstrainedDefault[T any](
 	c *Collection,
 	key Key,
-	convert func(value any) (T, error),
+	conversion conversion[T],
 	sub *subscription[T],
 	cvs []ConstrainedValue,
 ) {
@@ -536,7 +536,7 @@ func dispatchUpdateWithConstrainedDefault[T any](
 	// but so far constrained default settings are only used for primitive values so it's okay.
 	// If we have a constrained default value with a complex conversion function, this could be
 	// optimized to delay conversion until after we check DeepEqual.
-	newVal, raw := findAndResolveWithConstrainedDefaults(c, key, convert, cvs, sub.cdef, sub.prec)
+	newVal, raw := findAndResolveWithConstrainedDefaults(c, key, conversion, cvs, sub.cdef, sub.prec)
 
 	// compare raw (pre-conversion) values, if unchanged, skip this update. note that
 	// `usingDefaultValue` is equal to itself but nothing else.
@@ -575,6 +575,18 @@ func (sub *subscription[T]) dispatch(c *Collection, value T) {
 			sub.f(*pending)
 		}
 	}()
+}
+
+type conversion[T any] struct {
+	convert  func(any) (T, error)
+	uncached bool
+}
+
+func (v conversion[T]) value(c *Collection, key Key, cvp *ConstrainedValue) (T, error) {
+	if v.uncached {
+		return v.convert(cvp.Value)
+	}
+	return convertWithCache(c, key, v.convert, cvp)
 }
 
 func convertWithCache[T any](c *Collection, key Key, convert func(any) (T, error), cvp *ConstrainedValue) (T, error) {

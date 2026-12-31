@@ -11,6 +11,7 @@ type (
 		Name      string
 		GoType    string
 		IsGeneric bool
+		Uncached  bool
 	}
 	settingPrecedence struct {
 		Name                   string
@@ -47,28 +48,33 @@ var (
 	data = dynamicConfigData{
 		Types: []settingType{
 			{
-				Name:   "Bool",
-				GoType: "bool",
+				Name:     "Bool",
+				GoType:   "bool",
+				Uncached: true,
 			},
 			{
-				Name:   "Int",
-				GoType: "int",
+				Name:     "Int",
+				GoType:   "int",
+				Uncached: true,
 			},
 			{
-				Name:   "Float",
-				GoType: "float64",
+				Name:     "Float",
+				GoType:   "float64",
+				Uncached: true,
 			},
 			{
-				Name:   "String",
-				GoType: "string",
+				Name:     "String",
+				GoType:   "string",
+				Uncached: true,
 			},
 			{
 				Name:   "Duration",
 				GoType: "time.Duration",
 			},
 			{
-				Name:   "Map",
-				GoType: "map[string]any",
+				Name:     "Map",
+				GoType:   "map[string]any",
+				Uncached: true,
 			},
 			{
 				Name:      "Typed",
