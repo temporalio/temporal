@@ -3,6 +3,7 @@ package recordactivitytaskstarted
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -21,10 +22,13 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/payloads"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/worker_versioning"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -321,11 +325,22 @@ func setupMutableStateWithStartedActivity(t *testing.T, startedClock *clockspb.V
 		StartedEventId:   7, // already started
 		RequestId:        requestID,
 		StartedTime:      timestamppb.Now(),
-		Attempt:          1,
+		Attempt:          2,
 		StartedClock:     startedClock,
+
+		ScheduledTime:               timestamppb.Now(),
+		LastHeartbeatDetails:        payloads.EncodeString("heartbeat details"),
+		Version:                     3,
+		StartVersion:                4,
+		RetryInitialInterval:        durationpb.New(time.Second),
+		RetryBackoffCoefficient:     2,
+		RetryMaximumInterval:        durationpb.New(time.Minute),
+		RetryMaximumAttempts:        5,
+		RetryNonRetryableErrorTypes: []string{"non-retryable"},
 	}
 
 	mockMS.EXPECT().GetActivityInfo(scheduledEventID).Return(ai, true)
+	mockMS.EXPECT().GetWorkflowType().Return(&commonpb.WorkflowType{Name: "test-workflow-type"}).AnyTimes()
 	mockMS.EXPECT().GetActivityScheduledEvent(gomock.Any(), scheduledEventID).Return(
 		&historypb.HistoryEvent{EventId: scheduledEventID}, nil,
 	)
@@ -359,7 +374,7 @@ func TestRecordActivityTaskStarted_DuplicateRequest_NilStartedClock(t *testing.T
 		context.Background(), mockShard, mockMS, request, nil, nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, rejectCodeAccepted, code)
+	require.Equal(t, rejectCodeAlreadyAccepted, code)
 	require.NotNil(t, resp.Clock, "Clock must be non-nil even for pre-deploy activities")
 	require.Equal(t, fallbackClock, resp.Clock)
 }
@@ -377,8 +392,43 @@ func TestRecordActivityTaskStarted_DuplicateRequest_WithStartedClock(t *testing.
 		context.Background(), mockShard, mockMS, request, nil, nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, rejectCodeAccepted, code)
+	require.Equal(t, rejectCodeAlreadyAccepted, code)
 	require.Equal(t, storedClock, resp.Clock, "Should return the stored StartedClock")
+}
+
+// The response to a duplicate request may be the only one that reaches a worker, so it needs everything that the
+// response to the first request had.
+func TestRecordActivityTaskStarted_DuplicateRequest_ReturnsCompleteResponse(t *testing.T) {
+	storedClock := &clockspb.VectorClock{ClusterId: 1, ShardId: 1, Clock: 100}
+	mockShard, mockMS, request := setupMutableStateWithStartedActivity(t, storedClock)
+
+	resp, code, err := recordActivityTaskStarted(
+		context.Background(), mockShard, mockMS, request, nil, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, rejectCodeAlreadyAccepted, code)
+	require.NotNil(t, resp.GetStartedTime())
+	require.NotNil(t, resp.GetCurrentAttemptScheduledTime())
+	protorequire.ProtoEqual(t, &historyservice.RecordActivityTaskStartedResponse{
+		ScheduledEvent:              &historypb.HistoryEvent{EventId: request.GetScheduledEventId()},
+		StartedTime:                 resp.GetStartedTime(),
+		Attempt:                     2,
+		CurrentAttemptScheduledTime: resp.GetCurrentAttemptScheduledTime(),
+		HeartbeatDetails:            payloads.EncodeString("heartbeat details"),
+		WorkflowType:                &commonpb.WorkflowType{Name: "test-workflow-type"},
+		WorkflowNamespace:           "test-namespace",
+		Clock:                       storedClock,
+		Version:                     3,
+		StartVersion:                4,
+		Priority:                    resp.GetPriority(),
+		RetryPolicy: &commonpb.RetryPolicy{
+			InitialInterval:        durationpb.New(time.Second),
+			BackoffCoefficient:     2,
+			MaximumInterval:        durationpb.New(time.Minute),
+			MaximumAttempts:        5,
+			NonRetryableErrorTypes: []string{"non-retryable"},
+		},
+	}, resp)
 }
 
 func setupActivityOnNotActiveCluster(t *testing.T, ai *persistencespb.ActivityInfo, requestID string, stamp int32) (

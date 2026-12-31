@@ -8,6 +8,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -33,6 +34,8 @@ type rejectCode int32
 const (
 	rejectCodeUndefined rejectCode = iota
 	rejectCodeAccepted
+	// The same request started the activity before, so there is nothing to save.
+	rejectCodeAlreadyAccepted
 	rejectCodePaused
 	rejectCodeStartedTransition
 )
@@ -71,7 +74,7 @@ func Invoke(
 			}
 
 			return &api.UpdateWorkflowAction{
-				Noop: false,
+				Noop: rejectCode == rejectCodeAlreadyAccepted,
 				// Create new wft if a transition started with this activity.
 				// StartDeploymentTransition rescheduled pending wft, but this creates new
 				// one if there is no pending wft.
@@ -169,19 +172,17 @@ func recordActivityTaskStarted(
 
 	if ai.StartedEventId != common.EmptyEventID {
 		// The activity was started as part of the current request scope, so return a positive response.
-		response.StartedTime = ai.StartedTime
-		response.Attempt = ai.Attempt
-		if ai.StartedClock != nil {
-			response.Clock = ai.StartedClock
-		} else {
+		clock := ai.StartedClock
+		if clock == nil {
 			// Activity started before the StartedClock field was added.
 			// Create a fresh clock for the shard staleness check.
-			response.Clock, err = shardContext.NewVectorClock()
+			clock, err = shardContext.NewVectorClock()
 			if err != nil {
 				return nil, rejectCodeUndefined, err
 			}
 		}
-		return response, rejectCodeAccepted, nil
+		setStartedActivity(response, mutableState, ai, namespaceName, clock)
+		return response, rejectCodeAlreadyAccepted, nil
 	}
 
 	code, err := processActivityWorkflowRules(shardContext, request, mutableState, ai)
@@ -318,8 +319,21 @@ func recordActivityTaskStarted(
 		metrics.WorkerDeploymentBuildIDTag(pollerDeployment.GetBuildId(), breakdownMetricsByBuildID),
 	)
 
-	response.Clock = clock
+	setStartedActivity(response, mutableState, ai, namespaceName, clock)
 
+	return response, rejectCodeAccepted, nil
+}
+
+// setStartedActivity sets the fields of the response that are only known once the activity is started. A retry of the
+// same request must get the same values, because its response may be the only one that reaches a worker.
+func setStartedActivity(
+	response *historyservice.RecordActivityTaskStartedResponse,
+	mutableState historyi.MutableState,
+	ai *persistencespb.ActivityInfo,
+	namespaceName string,
+	clock *clockspb.VectorClock,
+) {
+	response.Clock = clock
 	response.StartedTime = ai.StartedTime
 	response.Attempt = ai.Attempt
 	response.HeartbeatDetails = ai.LastHeartbeatDetails
@@ -335,8 +349,6 @@ func recordActivityTaskStarted(
 		MaximumAttempts:        ai.RetryMaximumAttempts,
 		NonRetryableErrorTypes: ai.RetryNonRetryableErrorTypes,
 	}
-
-	return response, rejectCodeAccepted, nil
 }
 
 // TODO (Shahab): move this method to a better place
