@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
@@ -66,6 +67,7 @@ import (
 	replicationapi "go.temporal.io/server/service/history/api/replication"
 	"go.temporal.io/server/service/history/api/replicationadmin"
 	"go.temporal.io/server/service/history/api/requestcancelworkflow"
+	"go.temporal.io/server/service/history/api/rescheduleactivitytasks"
 	"go.temporal.io/server/service/history/api/resetactivity"
 	"go.temporal.io/server/service/history/api/resetstickytaskqueue"
 	"go.temporal.io/server/service/history/api/resetworkflow"
@@ -690,6 +692,18 @@ func (e *historyEngineImpl) RespondActivityTaskFailed(
 	req *historyservice.RespondActivityTaskFailedRequest,
 ) (*historyservice.RespondActivityTaskFailedResponse, error) {
 	return respondactivitytaskfailed.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+}
+
+// RescheduleActivityTasks redispatches the activity tasks identified by the tokens, which must all belong to one
+// workflow execution. Each rescheduled attempt counts as a heartbeat timeout: it uses the retry policy, and an
+// activity with no retries left times out. Tasks that are no longer running are skipped. The batch is applied
+// atomically.
+func (e *historyEngineImpl) RescheduleActivityTasks(
+	ctx context.Context,
+	namespaceID namespace.ID,
+	tokens []*tokenspb.Task,
+) error {
+	return rescheduleactivitytasks.Invoke(ctx, namespaceID, tokens, e.shardContext, e.workflowConsistencyChecker)
 }
 
 // RespondActivityTaskCanceled completes an activity task failure.
