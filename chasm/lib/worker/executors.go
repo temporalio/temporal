@@ -56,8 +56,7 @@ func (e *rescheduleBatchTaskExecutor) Execute(
 	if err != nil {
 		return err
 	}
-	// A lost response or failed completion write can replay the exact same attempts.
-	// History uses the attempt tokens to make those replays safe.
+	// Resending the same tokens is safe: History skips attempts that already ended.
 	response, err := e.historyClient.RescheduleActivityTasks(ctx, &historyservice.RescheduleActivityTasksRequest{
 		NamespaceId: ref.NamespaceID,
 		ShardId:     batch.GetShardId(),
@@ -70,7 +69,7 @@ func (e *rescheduleBatchTaskExecutor) Execute(
 		if _, _, err := chasm.UpdateComponent(ctx, ref, (*rescheduleBatch).retain, failed); err != nil {
 			return err
 		}
-		// Return an error so that the task retries the remaining attempts.
+		// Fail the task so it retries the rest.
 		return serviceerror.NewUnavailablef("%d of %d activities were not rescheduled", len(failed), len(batch.GetTaskTokens()))
 	}
 	_, _, err = chasm.UpdateComponent(ctx, ref, (*rescheduleBatch).complete, nil)

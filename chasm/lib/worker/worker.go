@@ -42,7 +42,6 @@ type WorkerGroup struct {
 	// ActivitiesPerWorker stores each worker's activity task tokens by worker instance key.
 	ActivitiesPerWorker chasm.Map[string, set.Set[string]]
 
-	// RescheduleBatches is keyed by batch index within the expired run.
 	RescheduleBatches chasm.Map[int, *rescheduleBatch]
 }
 
@@ -294,8 +293,7 @@ func (g *WorkerGroup) applyActivityBindings(ctx chasm.MutableContext, workerKey 
 	return activities.Get(ctx).Update(ctx, mutation)
 }
 
-// createRescheduleBatches moves eligible bindings into durable reschedule batches as the group closes.
-// Each batch holds tokens for one History shard, so its request goes to a single shard.
+// createRescheduleBatches moves the bindings into reschedule batches, each for one History shard.
 func (g *WorkerGroup) createRescheduleBatches(ctx chasm.MutableContext, numShards int32) error {
 	namespaceID := ctx.ExecutionKey().NamespaceID
 	serializer := tasktoken.NewSerializer()
@@ -306,7 +304,7 @@ func (g *WorkerGroup) createRescheduleBatches(ctx chasm.MutableContext, numShard
 			return err
 		}
 		for _, binding := range bindings {
-			// History rejects a batch with any token it can't use.
+			// One invalid token would fail the whole batch.
 			token, err := serializer.DeserializeRescheduleActivityTaskToken(namespaceID, []byte(binding))
 			if err != nil {
 				continue
@@ -320,7 +318,7 @@ func (g *WorkerGroup) createRescheduleBatches(ctx chasm.MutableContext, numShard
 			})
 		}
 	}
-	// After expiry the batches own rescheduling. Release the source nodes in this transaction.
+	// The batches now hold the tokens.
 	g.ActivitiesPerWorker = nil
 	if len(tokensByShard) == 0 {
 		return nil
@@ -343,20 +341,17 @@ func (g *WorkerGroup) createRescheduleBatches(ctx chasm.MutableContext, numShard
 	return nil
 }
 
-// rescheduleToken is an activity task token to reschedule, with the fields it is sorted by.
 type rescheduleToken struct {
 	businessID string
 	token      *tokenspb.Task
 	data       []byte
 }
 
-// compareRescheduleTokens orders tokens by workflow ID, run ID and activity ID, so that a batch holds each workflow's
-// tokens together and History can reschedule them in one update. Standalone activities sort by their business ID.
-// Identical tokens end up next to each other.
+// compareRescheduleTokens keeps each execution's tokens together, so History can reschedule them in one update, and
+// puts duplicates next to each other.
 func compareRescheduleTokens(a, b rescheduleToken) int {
 	return cmp.Or(
 		strings.Compare(a.businessID, b.businessID),
-		strings.Compare(a.token.GetRunId(), b.token.GetRunId()),
 		strings.Compare(a.token.GetActivityId(), b.token.GetActivityId()),
 		bytes.Compare(a.data, b.data),
 	)
@@ -384,7 +379,6 @@ func (b *rescheduleBatch) complete(_ chasm.MutableContext, _ chasm.NoValue) (cha
 	return nil, nil
 }
 
-// retain keeps only the tokens that History could not reschedule, so that the next attempt retries just those.
 func (b *rescheduleBatch) retain(_ chasm.MutableContext, failedTokens [][]byte) (chasm.NoValue, error) {
 	b.State.TaskTokens = failedTokens
 	return nil, nil

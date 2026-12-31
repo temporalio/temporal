@@ -22,12 +22,12 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// RescheduleBatchState holds the pending request for one batch of activity attempts on one History shard.
+// RescheduleBatchState holds the activity attempts a batch still has to reschedule.
 type RescheduleBatchState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Tokens acknowledged by the expired lease. An empty batch has completed.
+	// Task tokens still to reschedule. The batch is done when none remain.
 	TaskTokens [][]byte `protobuf:"bytes,1,rep,name=task_tokens,json=taskTokens,proto3" json:"task_tokens,omitempty"`
-	// History shard that owns every workflow in task_tokens.
+	// History shard of every activity in task_tokens.
 	ShardId       int32 `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

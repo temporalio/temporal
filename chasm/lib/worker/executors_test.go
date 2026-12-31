@@ -42,8 +42,7 @@ func TestLeaseExpiryValidation(t *testing.T) {
 	}
 }
 
-// newExpiredRescheduleBatch binds activities with tokens to a worker, expires the worker's lease, and returns the
-// resulting reschedule batch.
+// newExpiredRescheduleBatch binds tokens to a worker, expires its lease, and returns the batch.
 func newExpiredRescheduleBatch(t *testing.T, newTokens func(namespaceID string) [][]byte) (context.Context, *chasmtest.Engine, *rescheduleBatch, string, [][]byte) {
 	t.Helper()
 	h, ctx, engine, timeSource := newHeartbeatTestHandler(t)
@@ -137,7 +136,6 @@ func TestRescheduleBatchTaskRetriesFailedTokens(t *testing.T) {
 			ShardId:     1,
 			TaskTokens:  tokens,
 		}).Return(&historyservice.RescheduleActivityTasksResponse{FailedTaskTokens: tokens[1:]}, nil),
-		// Only the attempt History couldn't reschedule is sent again.
 		historyClient.EXPECT().RescheduleActivityTasks(gomock.Any(), &historyservice.RescheduleActivityTasksRequest{
 			NamespaceId: namespaceID,
 			ShardId:     1,
