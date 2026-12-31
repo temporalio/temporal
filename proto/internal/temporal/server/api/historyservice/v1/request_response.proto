@@ -1502,3 +1502,17 @@ message PollWorkflowExecutionTimeSkippingResponse {
 message OrphanedChildReplacementInfo {
   repeated temporal.server.api.history.v1.VersionHistoryItem parent_current_version_history_items = 1;
 }
+
+message RescheduleActivityTasksRequest {
+  option (routing).shard_id = "shard_id";
+
+  string namespace_id = 1;
+  // Activity task tokens, at most 100, all in namespace_id and on shard_id.
+  repeated bytes task_tokens = 2;
+  int32 shard_id = 3;
+}
+
+message RescheduleActivityTasksResponse {
+  // Tokens that hit a possibly transient error and can be retried.
+  repeated bytes failed_task_tokens = 1;
+}

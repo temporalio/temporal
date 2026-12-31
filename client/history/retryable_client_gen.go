@@ -806,6 +806,21 @@ func (c *retryableClient) RequestCancelWorkflowExecution(
 	return resp, err
 }
 
+func (c *retryableClient) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.RescheduleActivityTasksResponse, error) {
+	var resp *historyservice.RescheduleActivityTasksResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.RescheduleActivityTasks(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) ResetActivity(
 	ctx context.Context,
 	request *historyservice.ResetActivityRequest,

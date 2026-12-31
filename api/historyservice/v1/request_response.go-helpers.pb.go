@@ -6183,3 +6183,77 @@ func (this *OrphanedChildReplacementInfo) Equal(that interface{}) bool {
 
 	return proto.Equal(this, that1)
 }
+
+// Marshal an object of type RescheduleActivityTasksRequest to the protobuf v3 wire format
+func (val *RescheduleActivityTasksRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type RescheduleActivityTasksRequest from the protobuf v3 wire format
+func (val *RescheduleActivityTasksRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *RescheduleActivityTasksRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two RescheduleActivityTasksRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *RescheduleActivityTasksRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *RescheduleActivityTasksRequest
+	switch t := that.(type) {
+	case *RescheduleActivityTasksRequest:
+		that1 = t
+	case RescheduleActivityTasksRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type RescheduleActivityTasksResponse to the protobuf v3 wire format
+func (val *RescheduleActivityTasksResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type RescheduleActivityTasksResponse from the protobuf v3 wire format
+func (val *RescheduleActivityTasksResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *RescheduleActivityTasksResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two RescheduleActivityTasksResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *RescheduleActivityTasksResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *RescheduleActivityTasksResponse
+	switch t := that.(type) {
+	case *RescheduleActivityTasksResponse:
+		that1 = t
+	case RescheduleActivityTasksResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}

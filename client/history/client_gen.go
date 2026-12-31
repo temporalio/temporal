@@ -1011,6 +1011,26 @@ func (c *clientImpl) RequestCancelWorkflowExecution(
 	return response, nil
 }
 
+func (c *clientImpl) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.RescheduleActivityTasksResponse, error) {
+	shardID := request.GetShardId()
+	var response *historyservice.RescheduleActivityTasksResponse
+	op := func(ctx context.Context, client historyservice.HistoryServiceClient) error {
+		var err error
+		ctx, cancel := c.createContext(ctx)
+		defer cancel()
+		response, err = client.RescheduleActivityTasks(ctx, request, opts...)
+		return err
+	}
+	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
 func (c *clientImpl) ResetActivity(
 	ctx context.Context,
 	request *historyservice.ResetActivityRequest,

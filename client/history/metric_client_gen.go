@@ -737,6 +737,20 @@ func (c *metricClient) RequestCancelWorkflowExecution(
 	return c.client.RequestCancelWorkflowExecution(ctx, request, opts...)
 }
 
+func (c *metricClient) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.RescheduleActivityTasksResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientRescheduleActivityTasks")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.RescheduleActivityTasks(ctx, request, opts...)
+}
+
 func (c *metricClient) ResetActivity(
 	ctx context.Context,
 	request *historyservice.ResetActivityRequest,

@@ -1103,6 +1103,26 @@ func (mr *MockHistoryServiceClientMockRecorder) RequestCancelWorkflowExecution(c
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequestCancelWorkflowExecution", reflect.TypeOf((*MockHistoryServiceClient)(nil).RequestCancelWorkflowExecution), varargs...)
 }
 
+// RescheduleActivityTasks mocks base method.
+func (m *MockHistoryServiceClient) RescheduleActivityTasks(ctx context.Context, in *historyservice.RescheduleActivityTasksRequest, opts ...grpc.CallOption) (*historyservice.RescheduleActivityTasksResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "RescheduleActivityTasks", varargs...)
+	ret0, _ := ret[0].(*historyservice.RescheduleActivityTasksResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RescheduleActivityTasks indicates an expected call of RescheduleActivityTasks.
+func (mr *MockHistoryServiceClientMockRecorder) RescheduleActivityTasks(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RescheduleActivityTasks", reflect.TypeOf((*MockHistoryServiceClient)(nil).RescheduleActivityTasks), varargs...)
+}
+
 // ResetActivity mocks base method.
 func (m *MockHistoryServiceClient) ResetActivity(ctx context.Context, in *historyservice.ResetActivityRequest, opts ...grpc.CallOption) (*historyservice.ResetActivityResponse, error) {
 	m.ctrl.T.Helper()
@@ -2578,6 +2598,21 @@ func (m *MockHistoryServiceServer) RequestCancelWorkflowExecution(arg0 context.C
 func (mr *MockHistoryServiceServerMockRecorder) RequestCancelWorkflowExecution(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequestCancelWorkflowExecution", reflect.TypeOf((*MockHistoryServiceServer)(nil).RequestCancelWorkflowExecution), arg0, arg1)
+}
+
+// RescheduleActivityTasks mocks base method.
+func (m *MockHistoryServiceServer) RescheduleActivityTasks(arg0 context.Context, arg1 *historyservice.RescheduleActivityTasksRequest) (*historyservice.RescheduleActivityTasksResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RescheduleActivityTasks", arg0, arg1)
+	ret0, _ := ret[0].(*historyservice.RescheduleActivityTasksResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RescheduleActivityTasks indicates an expected call of RescheduleActivityTasks.
+func (mr *MockHistoryServiceServerMockRecorder) RescheduleActivityTasks(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RescheduleActivityTasks", reflect.TypeOf((*MockHistoryServiceServer)(nil).RescheduleActivityTasks), arg0, arg1)
 }
 
 // ResetActivity mocks base method.

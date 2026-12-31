@@ -528,4 +528,10 @@ service HistoryService {
   rpc PollWorkflowExecutionTimeSkipping(PollWorkflowExecutionTimeSkippingRequest) returns (PollWorkflowExecutionTimeSkippingResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
   }
+
+  // RescheduleActivityTasks handles each activity attempt as a heartbeat timeout. Attempts that already ended are
+  // skipped, so a failed request can be retried.
+  rpc RescheduleActivityTasks(RescheduleActivityTasksRequest) returns (RescheduleActivityTasksResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
 }

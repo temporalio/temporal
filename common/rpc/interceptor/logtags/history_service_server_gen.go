@@ -336,6 +336,10 @@ func (wt *WorkflowTags) extractFromHistoryServiceServerMessage(message any) []ta
 		}
 	case *historyservice.RequestCancelWorkflowExecutionResponse:
 		return nil
+	case *historyservice.RescheduleActivityTasksRequest:
+		return nil
+	case *historyservice.RescheduleActivityTasksResponse:
+		return nil
 	case *historyservice.ResetActivityRequest:
 		return []tag.Tag{
 			tag.WorkflowID(r.GetFrontendRequest().GetExecution().GetWorkflowId()),

@@ -60,6 +60,7 @@ import (
 	"go.temporal.io/server/service/history/api/forcedeleteworkflowexecution"
 	"go.temporal.io/server/service/history/api/getdlqtasks"
 	"go.temporal.io/server/service/history/api/listqueues"
+	"go.temporal.io/server/service/history/api/rescheduleactivitytasks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
@@ -414,6 +415,131 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 		}
 	}
 	return response, nil
+}
+
+// RescheduleActivityTasks updates each workflow once, and each standalone activity separately.
+func (h *Handler) RescheduleActivityTasks(
+	ctx context.Context,
+	request *historyservice.RescheduleActivityTasksRequest,
+) (*historyservice.RescheduleActivityTasksResponse, error) {
+	namespaceID := namespace.ID(request.GetNamespaceId())
+	tokens, err := h.tokenSerializer.DeserializeRescheduleActivityTaskTokens(namespaceID.String(), request.GetTaskTokens())
+	if err != nil {
+		return nil, err
+	}
+	if err := h.validateRescheduleShard(namespaceID, request.GetShardId(), tokens); err != nil {
+		return nil, err
+	}
+	if len(tokens) == 0 {
+		return &historyservice.RescheduleActivityTasksResponse{}, nil
+	}
+
+	shardContext, err := h.controller.GetShardByID(request.GetShardId())
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	response := &historyservice.RescheduleActivityTasksResponse{}
+	workflows, standalone := groupRescheduleTokens(tokens)
+	reschedule := func(indexes []int, fn func() error) error {
+		err := fn()
+		failed, requestErr := rescheduleResult(ctx, err)
+		if requestErr != nil {
+			return h.convertError(requestErr)
+		}
+		if failed {
+			token := tokens[indexes[0]]
+			h.throttledLogger.Warn("Failed to reschedule activity tasks",
+				tag.WorkflowNamespaceID(namespaceID.String()),
+				tag.WorkflowID(token.GetWorkflowId()),
+				tag.WorkflowRunID(token.GetRunId()),
+				tag.ActivityID(tasktoken.BusinessID(token)),
+				tag.Counter(len(indexes)),
+				tag.Error(err))
+			for _, i := range indexes {
+				response.FailedTaskTokens = append(response.FailedTaskTokens, request.GetTaskTokens()[i])
+			}
+		}
+		return nil
+	}
+	for _, indexes := range workflows {
+		workflowTokens := make([]*tokenspb.Task, len(indexes))
+		for j, i := range indexes {
+			workflowTokens[j] = tokens[i]
+		}
+		if err := reschedule(indexes, func() error {
+			return engine.RescheduleActivityTasks(ctx, namespaceID, workflowTokens)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for _, i := range standalone {
+		if err := reschedule([]int{i}, func() error {
+			return rescheduleactivitytasks.InvokeStandalone(ctx, namespaceID, tokens[i])
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return response, nil
+}
+
+func (h *Handler) validateRescheduleShard(namespaceID namespace.ID, shardID int32, tokens []*tokenspb.Task) error {
+	for i, token := range tokens {
+		if tokenShardID := h.config.GetShardID(namespaceID, tasktoken.BusinessID(token)); tokenShardID != shardID {
+			return serviceerror.NewInvalidArgumentf(
+				"Activity task token at index %d is for shard %d, not request shard %d", i, tokenShardID, shardID)
+		}
+	}
+	return nil
+}
+
+// groupRescheduleTokens groups workflow token indexes by execution, in first-seen order, and returns standalone token
+// indexes separately.
+func groupRescheduleTokens(tokens []*tokenspb.Task) (workflows [][]int, standalone []int) {
+	type executionKey struct{ workflowID, runID string }
+	groupIndex := make(map[executionKey]int)
+	for i, token := range tokens {
+		if len(token.GetComponentRef()) > 0 {
+			standalone = append(standalone, i)
+			continue
+		}
+		key := executionKey{workflowID: token.GetWorkflowId(), runID: token.GetRunId()}
+		g, ok := groupIndex[key]
+		if !ok {
+			g = len(workflows)
+			groupIndex[key] = g
+			workflows = append(workflows, nil)
+		}
+		workflows[g] = append(workflows[g], i)
+	}
+	return workflows, standalone
+}
+
+// rescheduleResult reports whether an attempt can be retried, or the whole request should fail, as on a lost shard.
+func rescheduleResult(ctx context.Context, err error) (failed bool, requestErr error) {
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, err
+	}
+	if _, ok := errors.AsType[*persistence.ShardOwnershipLostError](err); ok {
+		return false, err
+	}
+	if _, ok := errors.AsType[*serviceerrors.ShardOwnershipLost](err); ok {
+		return false, err
+	}
+	// The attempt already ended, or its execution is gone.
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return false, nil
+	}
+	if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
+		return false, nil
+	}
+	return true, nil
 }
 
 // RespondActivityTaskCompleted - records completion of an activity task
