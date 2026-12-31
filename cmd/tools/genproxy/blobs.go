@@ -143,4 +143,6 @@ var ignoredBytes = map[protoreflect.FullName]string{
 		"HistoryEventRef, an event ID and batch ID (MutableStateImpl.GenerateEventLoadToken)",
 	"temporal.server.chasm.lib.set.proto.v1.SetState.values": "elements of a CHASM string set " +
 		"(chasm/lib/set), which holds identifiers such as activity task tokens, not payloads or failures",
+	"temporal.server.chasm.lib.worker.proto.v1.RescheduleBatchState.task_tokens": "serialized activity " +
+		"task tokens (token/v1 Task), not payloads or failures",
 }

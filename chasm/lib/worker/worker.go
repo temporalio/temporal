@@ -3,15 +3,23 @@
 package worker
 
 import (
+	"bytes"
+	"cmp"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -33,6 +41,8 @@ type WorkerGroup struct {
 
 	// ActivitiesPerWorker stores each worker's activity task tokens by worker instance key.
 	ActivitiesPerWorker chasm.Map[string, set.Set[string]]
+
+	RescheduleBatches chasm.Map[int, *rescheduleBatch]
 }
 
 // newWorkerGroup creates an active group without a lease.
@@ -60,7 +70,7 @@ func (g *WorkerGroup) Terminate(
 	ctx chasm.MutableContext,
 	_ chasm.TerminateComponentRequest,
 ) (chasm.TerminateComponentResponse, error) {
-	return chasm.TerminateComponentResponse{}, transitionLeaseExpired.Apply(g, ctx, eventLeaseExpired{})
+	return chasm.TerminateComponentResponse{}, transitionTerminated.Apply(g, ctx, chasm.NoValue(nil))
 }
 
 func (g *WorkerGroup) StateMachineState() workerstatepb.WorkerGroupStatus {
@@ -281,4 +291,95 @@ func (g *WorkerGroup) applyActivityBindings(ctx chasm.MutableContext, workerKey 
 	}
 
 	return activities.Get(ctx).Update(ctx, mutation)
+}
+
+// createRescheduleBatches moves the bindings into reschedule batches, each for one History shard.
+func (g *WorkerGroup) createRescheduleBatches(ctx chasm.MutableContext, numShards int32) error {
+	namespaceID := ctx.ExecutionKey().NamespaceID
+	serializer := tasktoken.NewSerializer()
+	tokensByShard := make(map[int32][]rescheduleToken)
+	for _, field := range g.ActivitiesPerWorker {
+		bindings, err := field.Get(ctx).Read(ctx)
+		if err != nil {
+			return err
+		}
+		for _, binding := range bindings {
+			// One invalid token would fail the whole batch.
+			token, err := serializer.DeserializeRescheduleActivityTaskToken(namespaceID, []byte(binding))
+			if err != nil {
+				continue
+			}
+			businessID := tasktoken.BusinessID(token)
+			shardID := common.WorkflowIDToHistoryShard(namespaceID, businessID, numShards)
+			tokensByShard[shardID] = append(tokensByShard[shardID], rescheduleToken{
+				businessID: businessID,
+				token:      token,
+				data:       []byte(binding),
+			})
+		}
+	}
+	// The batches now hold the tokens.
+	g.ActivitiesPerWorker = nil
+	if len(tokensByShard) == 0 {
+		return nil
+	}
+	g.RescheduleBatches = make(chasm.Map[int, *rescheduleBatch])
+	for _, shardID := range slices.Sorted(maps.Keys(tokensByShard)) {
+		tokens := tokensByShard[shardID]
+		slices.SortFunc(tokens, compareRescheduleTokens)
+		tokens = slices.CompactFunc(tokens, func(a, b rescheduleToken) bool { return bytes.Equal(a.data, b.data) })
+		for chunk := range slices.Chunk(tokens, tasktoken.MaxRescheduleActivityTaskTokens) {
+			data := make([][]byte, len(chunk))
+			for i, token := range chunk {
+				data[i] = token.data
+			}
+			batch := &rescheduleBatch{State: &workerstatepb.RescheduleBatchState{ShardId: shardID, TaskTokens: data}}
+			g.RescheduleBatches[len(g.RescheduleBatches)] = chasm.NewComponentField(ctx, batch)
+			ctx.AddTask(batch, chasm.TaskAttributes{}, &workerstatepb.RescheduleBatchTask{})
+		}
+	}
+	return nil
+}
+
+type rescheduleToken struct {
+	businessID string
+	token      *tokenspb.Task
+	data       []byte
+}
+
+// compareRescheduleTokens keeps each execution's tokens together, so History can reschedule them in one update, and
+// puts duplicates next to each other.
+func compareRescheduleTokens(a, b rescheduleToken) int {
+	return cmp.Or(
+		strings.Compare(a.businessID, b.businessID),
+		strings.Compare(a.token.GetActivityId(), b.token.GetActivityId()),
+		bytes.Compare(a.data, b.data),
+	)
+}
+
+// rescheduleBatch is detached so that its task can run after the WorkerGroup closes.
+type rescheduleBatch struct {
+	chasm.UnimplementedComponent
+	State *workerstatepb.RescheduleBatchState
+}
+
+func (b *rescheduleBatch) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	if len(b.State.GetTaskTokens()) == 0 {
+		return chasm.LifecycleStateCompleted
+	}
+	return chasm.LifecycleStateRunning
+}
+
+func (b *rescheduleBatch) loadTokens(_ chasm.Context, _ chasm.NoValue) (*workerstatepb.RescheduleBatchState, error) {
+	return common.CloneProto(b.State), nil
+}
+
+func (b *rescheduleBatch) complete(_ chasm.MutableContext, _ chasm.NoValue) (chasm.NoValue, error) {
+	b.State = &workerstatepb.RescheduleBatchState{}
+	return nil, nil
+}
+
+func (b *rescheduleBatch) retain(_ chasm.MutableContext, failedTokens [][]byte) (chasm.NoValue, error) {
+	b.State.TaskTokens = failedTokens
+	return nil, nil
 }

@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.worker.proto.v1;
+
+option go_package = "go.temporal.io/server/chasm/lib/worker/gen/workerpb;workerpb";
+
+// RescheduleBatchState holds the activity attempts a batch still has to reschedule.
+message RescheduleBatchState {
+  // Task tokens still to reschedule. The batch is done when none remain.
+  repeated bytes task_tokens = 1;
+  // History shard of every activity in task_tokens.
+  int32 shard_id = 2;
+}
+
+// RescheduleBatchTask submits a reschedule batch to History.
+message RescheduleBatchTask {}
