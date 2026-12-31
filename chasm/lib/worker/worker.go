@@ -71,9 +71,7 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 	g.Status = status
 }
 
-// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports. Every heartbeat renews
-// the lease, but each version is applied once: an exact retry gets the same acknowledgment, and an older version gets
-// none.
+// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports, once per version.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
@@ -94,10 +92,16 @@ func (g *WorkerGroup) recordHeartbeat(
 		return nil, err
 	}
 
-	if version == 0 || version < g.AcceptedHeartbeatVersion {
+	switch accepted := g.AcceptedHeartbeatVersion; {
+	case version == 0:
+		// Unversioned heartbeats have no bindings, so they only renew the lease.
 		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
-	}
-	if version > g.AcceptedHeartbeatVersion {
+	case version < accepted:
+		// A newer version was already acknowledged.
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+	case version == accepted:
+		// An exact retry gets the same acknowledgment without applying its bindings again.
+	case version > accepted:
 		for i, worker := range heartbeat.GetWorkerHeartbeat() {
 			if err := g.applyActivityBindings(ctx, worker.GetWorkerInstanceKey(), mutations[i]); err != nil {
 				return nil, err
