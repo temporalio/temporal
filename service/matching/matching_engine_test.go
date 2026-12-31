@@ -855,9 +855,8 @@ func (s *matchingEngineSuite) TestSyncMatchDeliversWorkflowTaskAfterLostStartedR
 	s.testSyncMatchDeliversStartedWorkflowTask(true)
 }
 
-// History saves the workflow task start, but its response takes longer than a sync match may wait, or never arrives.
-// The caller must still get its answer in time, and the worker must still get the task, because no other poll can
-// start it anymore.
+// History saves the start of the workflow task, but its response is late or lost. The caller must get its answer in
+// time, and the worker must get the task.
 func (s *matchingEngineSuite) testSyncMatchDeliversStartedWorkflowTask(firstResponseLost bool) {
 	tv := testvars.New(s.T())
 	s.matchingEngine.config.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(5 * time.Second)
@@ -985,7 +984,7 @@ func TestRecordBacklogTaskStarted(t *testing.T) {
 	}
 }
 
-// A panic in a call must not end the process, and the error must not be one that makes the poll drop the task.
+// A panic in a call must become a retryable error.
 func TestRecordBacklogTaskStartedPanic(t *testing.T) {
 	t.Parallel()
 

@@ -396,8 +396,7 @@ func TestRecordActivityTaskStarted_DuplicateRequest_WithStartedClock(t *testing.
 	require.Equal(t, storedClock, resp.Clock, "Should return the stored StartedClock")
 }
 
-// The response to a duplicate request may be the only one that reaches a worker, so it needs everything that the
-// response to the first request had.
+// The response to a duplicate request must be complete, because it may be the only one that reaches a worker.
 func TestRecordActivityTaskStarted_DuplicateRequest_ReturnsCompleteResponse(t *testing.T) {
 	storedClock := &clockspb.VectorClock{ClusterId: 1, ShardId: 1, Clock: 100}
 	mockShard, mockMS, request := setupMutableStateWithStartedActivity(t, storedClock)

@@ -4408,9 +4408,9 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 	})
 }
 
-// recordTaskStarted calls record, which must send the same request ID every time. If the first call takes too long,
-// record is called once more. History may have saved the start, and then it only returns the task for the same request
-// ID. The caller of a sync match (history transfer queue) can't wait any longer, so it gets its answer first.
+// recordTaskStarted calls record, and calls it once more if the first call takes too long. Both calls must send the same
+// request ID, because History returns a started task only for the request ID that started it. The caller of a sync match
+// (history transfer queue) can't wait for the second call, so it gets its answer first.
 func recordTaskStarted[T any](
 	ctx context.Context,
 	logger log.Logger,
@@ -4434,10 +4434,9 @@ func recordTaskStarted[T any](
 	return resp, err
 }
 
-// recordBacklogTaskStarted is recordTaskStarted for a task without a waiting caller. It never makes more than two calls,
-// and only one if History replies within retryDelay or retryDelay is 0. The first call goes on during the second one,
-// because its deadline is also the deadline of the save in History, and a save that is cut off makes History acquire
-// the whole shard again.
+// recordBacklogTaskStarted is recordTaskStarted for a task without a waiting caller. The second call starts after
+// retryDelay, or never if retryDelay is 0. It doesn't cancel the first call, because that could interrupt the save in
+// History. History has to acquire the shard again after an interrupted save.
 func recordBacklogTaskStarted[T any](
 	ctx context.Context,
 	logger log.Logger,
@@ -4448,8 +4447,7 @@ func recordBacklogTaskStarted[T any](
 		resp T
 		err  error
 	}
-	// Ends the other call when one has delivered the task. That can't cut off a save: History handles one start of a
-	// workflow at a time.
+	// Stops the other call once one has returned the task. The start is saved by then, so this can't interrupt the save.
 	ctx, cancelCalls := context.WithCancel(ctx)
 	defer cancelCalls()
 	results := make(chan result, 2)

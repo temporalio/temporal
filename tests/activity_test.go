@@ -557,8 +557,7 @@ func (s *ActivityTestSuite) TestBacklogDeliversStartedActivity() {
 		slowSave            bool  // the save of the start is held until Matching asks again
 		startToCloseTimeout time.Duration
 	}{
-		// Matching asks again after 1s in this test, so the first attempt is still running in all cases. 5s is shorter
-		// than Matching waits for one response (10s).
+		// 15s is longer than Matching waits for one response (10s), 5s is shorter.
 		{name: "ResponseInTime", startToCloseTimeout: 15 * time.Second},
 		{name: "LostResponse", responseLost: true, startToCloseTimeout: 15 * time.Second},
 		{name: "LostResponseWithSingleAttempt", responseLost: true, maximumAttempts: 1, startToCloseTimeout: 15 * time.Second},

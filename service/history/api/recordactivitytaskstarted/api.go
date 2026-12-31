@@ -34,7 +34,6 @@ type rejectCode int32
 const (
 	rejectCodeUndefined rejectCode = iota
 	rejectCodeAccepted
-	// The same request started the activity before, so there is nothing to save.
 	rejectCodeAlreadyAccepted
 	rejectCodePaused
 	rejectCodeStartedTransition
@@ -324,8 +323,8 @@ func recordActivityTaskStarted(
 	return response, rejectCodeAccepted, nil
 }
 
-// setStartedActivity sets the fields of the response that are only known once the activity is started. A retry of the
-// same request must get the same values, because its response may be the only one that reaches a worker.
+// setStartedActivity sets the response fields of a started activity. A repeated request must get the same values as the
+// first one.
 func setStartedActivity(
 	response *historyservice.RecordActivityTaskStartedResponse,
 	mutableState historyi.MutableState,

@@ -116,7 +116,7 @@ func (s *flowControlTestSuite) TestActivityTaskConcurrencyLimit() {
 }
 
 // History saves the start of every activity, but Matching does not get the first response and has to ask again. The
-// activities must keep their slots meanwhile, or they would exceed the limit or be dropped.
+// activities must keep their slots until then.
 func (s *flowControlTestSuite) TestLostStartResponsesKeepSlots() {
 	const activityCount = int(flowControlConcurrencyLimit * 2)
 
