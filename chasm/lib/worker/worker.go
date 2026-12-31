@@ -71,7 +71,8 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 	g.Status = status
 }
 
-// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports, once per version.
+// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports, once per version. An
+// older version than the one already accepted changes nothing.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
@@ -86,31 +87,39 @@ func (g *WorkerGroup) recordHeartbeat(
 		return nil, err
 	}
 
-	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
-		leaseDuration: leaseDuration(ctx, heartbeat),
-	}); err != nil {
-		return nil, err
-	}
-
+	var renewLease, applyBindings, acknowledge bool
 	switch accepted := g.AcceptedHeartbeatVersion; {
 	case version == 0:
-		// Unversioned heartbeats have no bindings, so they only renew the lease.
-		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+		// Unversioned heartbeats have no bindings.
+		renewLease, applyBindings, acknowledge = true, false, false
 	case accepted == 0:
 		// The first versioned heartbeat of this run, from a new worker group or after a lease expiry. The run doesn't
 		// know which versions an expired run accepted, so it accepts any version.
-		if err := g.acceptVersion(ctx, heartbeat.GetWorkerHeartbeat(), mutations, version); err != nil {
-			return nil, err
-		}
+		renewLease, applyBindings, acknowledge = true, true, true
 	case version < accepted:
-		// A newer version was already acknowledged.
-		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+		// A newer version was already acknowledged and renewed the lease, so an older request changes nothing.
+		renewLease, applyBindings, acknowledge = false, false, false
 	case version == accepted:
-		// An exact retry gets the same acknowledgment without applying its bindings again.
+		// An exact retry. Its bindings were already applied.
+		renewLease, applyBindings, acknowledge = true, false, true
 	case version > accepted:
+		renewLease, applyBindings, acknowledge = true, true, true
+	}
+
+	if renewLease {
+		if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
+			leaseDuration: leaseDuration(ctx, heartbeat),
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if applyBindings {
 		if err := g.acceptVersion(ctx, heartbeat.GetWorkerHeartbeat(), mutations, version); err != nil {
 			return nil, err
 		}
+	}
+	if !acknowledge {
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 	}
 	// The token is opaque to the SDK, so it's just the version.
 	return &workflowservice.RecordWorkerHeartbeatResponse{
