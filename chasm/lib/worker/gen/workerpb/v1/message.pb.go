@@ -88,10 +88,10 @@ type WorkerGroupState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Lifecycle of the group.
 	Status WorkerGroupStatus `protobuf:"varint,2,opt,name=status,proto3,enum=temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus" json:"status,omitempty"`
-	// The latest heartbeat version durably accepted by this group.
-	AcceptedHeartbeatVersion int64 `protobuf:"varint,3,opt,name=accepted_heartbeat_version,json=acceptedHeartbeatVersion,proto3" json:"accepted_heartbeat_version,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Sequence number of the latest report this run accepted. Zero before the first.
+	AckSequence   int64 `protobuf:"varint,3,opt,name=ack_sequence,json=ackSequence,proto3" json:"ack_sequence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkerGroupState) Reset() {
@@ -131,9 +131,64 @@ func (x *WorkerGroupState) GetStatus() WorkerGroupStatus {
 	return WORKER_GROUP_STATUS_UNSPECIFIED
 }
 
-func (x *WorkerGroupState) GetAcceptedHeartbeatVersion() int64 {
+func (x *WorkerGroupState) GetAckSequence() int64 {
 	if x != nil {
-		return x.AcceptedHeartbeatVersion
+		return x.AckSequence
+	}
+	return 0
+}
+
+// HeartbeatAckToken is what a worker heartbeat ACK token encodes. It's opaque to the SDK.
+type HeartbeatAckToken struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The run that accepted the report.
+	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// The report's sequence number in that run.
+	Sequence      int64 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HeartbeatAckToken) Reset() {
+	*x = HeartbeatAckToken{}
+	mi := &file_temporal_server_chasm_lib_worker_proto_v1_message_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatAckToken) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatAckToken) ProtoMessage() {}
+
+func (x *HeartbeatAckToken) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_worker_proto_v1_message_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatAckToken.ProtoReflect.Descriptor instead.
+func (*HeartbeatAckToken) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *HeartbeatAckToken) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *HeartbeatAckToken) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
 	}
 	return 0
 }
@@ -142,10 +197,13 @@ var File_temporal_server_chasm_lib_worker_proto_v1_message_proto protoreflect.Fi
 
 const file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"7temporal/server/chasm/lib/worker/proto/v1/message.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"\xa6\x01\n" +
+	"7temporal/server/chasm/lib/worker/proto/v1/message.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"\x8b\x01\n" +
 	"\x10WorkerGroupState\x12T\n" +
-	"\x06status\x18\x02 \x01(\x0e2<.temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatusR\x06status\x12<\n" +
-	"\x1aaccepted_heartbeat_version\x18\x03 \x01(\x03R\x18acceptedHeartbeatVersion*z\n" +
+	"\x06status\x18\x02 \x01(\x0e2<.temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatusR\x06status\x12!\n" +
+	"\fack_sequence\x18\x03 \x01(\x03R\vackSequence\"F\n" +
+	"\x11HeartbeatAckToken\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1a\n" +
+	"\bsequence\x18\x02 \x01(\x03R\bsequence*z\n" +
 	"\x11WorkerGroupStatus\x12#\n" +
 	"\x1fWORKER_GROUP_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aWORKER_GROUP_STATUS_ACTIVE\x10\x01\x12 \n" +
@@ -164,10 +222,11 @@ func file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDescGZIP() 
 }
 
 var file_temporal_server_chasm_lib_worker_proto_v1_message_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_temporal_server_chasm_lib_worker_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_temporal_server_chasm_lib_worker_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_temporal_server_chasm_lib_worker_proto_v1_message_proto_goTypes = []any{
-	(WorkerGroupStatus)(0),   // 0: temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus
-	(*WorkerGroupState)(nil), // 1: temporal.server.chasm.lib.worker.proto.v1.WorkerGroupState
+	(WorkerGroupStatus)(0),    // 0: temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus
+	(*WorkerGroupState)(nil),  // 1: temporal.server.chasm.lib.worker.proto.v1.WorkerGroupState
+	(*HeartbeatAckToken)(nil), // 2: temporal.server.chasm.lib.worker.proto.v1.HeartbeatAckToken
 }
 var file_temporal_server_chasm_lib_worker_proto_v1_message_proto_depIdxs = []int32{
 	0, // 0: temporal.server.chasm.lib.worker.proto.v1.WorkerGroupState.status:type_name -> temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus
@@ -189,7 +248,7 @@ func file_temporal_server_chasm_lib_worker_proto_v1_message_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDesc), len(file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   1,
+			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

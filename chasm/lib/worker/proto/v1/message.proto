@@ -9,8 +9,16 @@ message WorkerGroupState {
   // Lifecycle of the group.
   WorkerGroupStatus status = 2;
 
-  // The latest heartbeat version durably accepted by this group.
-  int64 accepted_heartbeat_version = 3;
+  // Sequence number of the latest report this run accepted. Zero before the first.
+  int64 ack_sequence = 3;
+}
+
+// HeartbeatAckToken is what a worker heartbeat ACK token encodes. It's opaque to the SDK.
+message HeartbeatAckToken {
+  // The run that accepted the report.
+  string run_id = 1;
+  // The report's sequence number in that run.
+  int64 sequence = 2;
 }
 
 // WorkerGroupStatus describes the lifecycle of a worker group run.

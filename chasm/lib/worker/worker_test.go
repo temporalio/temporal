@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
-	workerpb "go.temporal.io/api/worker/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
@@ -29,7 +28,8 @@ func TestRecordHeartbeat(t *testing.T) {
 	_, err := group.recordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{})
 	require.NoError(t, err)
 	protorequire.ProtoEqual(t, &workerstatepb.WorkerGroupState{
-		Status: workerstatepb.WORKER_GROUP_STATUS_ACTIVE,
+		Status:      workerstatepb.WORKER_GROUP_STATUS_ACTIVE,
+		AckSequence: 1,
 	}, group.WorkerGroupState)
 	require.Equal(t, []chasm.MockTask{{
 		Component:  group,
@@ -89,28 +89,6 @@ func TestRecordHeartbeatLeaseDuration(t *testing.T) {
 			require.Equal(t, now.Add(tc.lease), ctx.Tasks[0].Attributes.ScheduledTime)
 		})
 	}
-}
-
-func TestRecordHeartbeatOlderVersionKeepsLease(t *testing.T) {
-	t.Parallel()
-	ctx := &chasm.MockMutableContext{}
-	configureHeartbeatContext(t, ctx)
-	group := newWorkerGroup()
-	record := func(version int64) {
-		t.Helper()
-		req := newGroupHeartbeatRequest("group", "worker")
-		req.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: version}
-		_, err := group.recordHeartbeat(ctx, req)
-		require.NoError(t, err)
-	}
-
-	record(2)
-	require.Len(t, ctx.Tasks, 1)
-	record(1)
-	require.Len(t, ctx.Tasks, 1)
-	// An exact retry still renews the lease.
-	record(2)
-	require.Len(t, ctx.Tasks, 2)
 }
 
 func TestRecordHeartbeatRejectsNegativeTimeout(t *testing.T) {

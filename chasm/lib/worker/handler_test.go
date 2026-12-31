@@ -92,45 +92,60 @@ func TestRecordHeartbeatHandlerReconnect(t *testing.T) {
 	require.Equal(t, workerstatepb.WORKER_GROUP_STATUS_INACTIVE, old.component.Status)
 }
 
-func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
+func TestRecordHeartbeatHandlerAckTokens(t *testing.T) {
 	t.Parallel()
 	b := newBindingTester(t)
-	send := func(version int64, bindings ...*workerpb.TaskBinding) *workflowservice.RecordWorkerHeartbeatResponse {
+	send := func(token []byte, bindings ...*workerpb.TaskBinding) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 		t.Helper()
-		response, err := b.sendVersion(version, workerHeartbeat("worker", bindings...))
+		return b.sendToken(token, workerHeartbeat("worker", bindings...))
+	}
+	accepted := func(token []byte, bindings ...*workerpb.TaskBinding) []byte {
+		t.Helper()
+		response, err := send(token, bindings...)
 		require.NoError(t, err)
-		return response
+		require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, response.GetStatus())
+		require.NotEmpty(t, response.GetAckToken())
+		return response.GetAckToken()
+	}
+	earlierRun := func(token []byte) []byte {
+		t.Helper()
+		return editAckToken(t, token, func(token *ackToken) { token.runID = "earlier-run" })
 	}
 
-	first := send(1, addBinding("a"))
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, first.GetStatus())
-	second := send(2, removeBinding("a"), addBinding("b"))
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, second.GetStatus())
-	require.NotEqual(t, first.GetAckToken(), second.GetAckToken())
+	// The first report of a run accepts any token, here one from an expired run.
+	first := accepted(earlierRun(accepted(nil)), addBinding("a"))
+	second := accepted(first, addBinding("b"))
+	require.NotEqual(t, first, second)
+	// The ACK for the second report was lost, so the next report still has the first token.
+	third := accepted(first, addBinding("b"), addBinding("c"))
+	// A report with no token holds every change since the SDK started.
+	accepted(nil, addBinding("a"), addBinding("b"), addBinding("c"))
+	require.ElementsMatch(t, []string{"a", "b", "c"}, b.read("worker"))
 
-	// An exact retry is acknowledged again without applying its bindings again.
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, send(2, removeBinding("a"), addBinding("b")).GetStatus())
-	// An older version gets no acknowledgment and doesn't add "a" back.
-	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, send(1, addBinding("a")))
-	require.Equal(t, []string{"b"}, b.read("worker"))
+	// A token ahead of the run, as after a failover, isn't acknowledged and its bindings aren't applied.
+	ahead := editAckToken(t, third, func(token *ackToken) { token.sequence += 10 })
+	response, err := send(ahead, addBinding("d"))
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, response)
+	require.ElementsMatch(t, []string{"a", "b", "c"}, b.read("worker"))
 
-	_, err := b.sendVersion(0, workerHeartbeat("worker", addBinding("c")))
+	// A token from an earlier run means the SDK never got this run's first ACK.
+	accepted(earlierRun(third), addBinding("d"))
+	require.ElementsMatch(t, []string{"a", "b", "c", "d"}, b.read("worker"))
+
+	_, err = send([]byte{0xff, 0xff, 0xff})
 	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
 }
 
-func TestRecordHeartbeatHandlerAcceptsAnyFirstVersion(t *testing.T) {
-	t.Parallel()
-	b := newBindingTester(t)
-	// A run that starts after a lease expiry gets the SDK's next version, not 1.
-	response, err := b.sendVersion(7, workerHeartbeat("worker", addBinding("a")))
+// editAckToken returns token with edit applied to what it encodes.
+func editAckToken(t *testing.T, token []byte, edit func(*ackToken)) []byte {
+	t.Helper()
+	decoded, err := decodeAckToken(token, "")
 	require.NoError(t, err)
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, response.GetStatus())
-	require.Equal(t, []string{"a"}, b.read("worker"))
-
-	// The ACK token is the group's ref.
-	ref, err := chasm.DeserializeComponentRef(response.GetAckToken())
+	edit(&decoded)
+	edited, err := decoded.encode()
 	require.NoError(t, err)
-	require.Equal(t, "group", ref.BusinessID)
+	return edited
 }
 
 func TestRecordHeartbeatHandlerAppliesActivityBindings(t *testing.T) {
@@ -205,10 +220,9 @@ func TestRecordHeartbeatHandlerRejectsWholeRequest(t *testing.T) {
 
 // bindingTester sends heartbeats with activity bindings to one worker group and reads back each worker's set.
 type bindingTester struct {
-	t       *testing.T
-	h       *handler
-	ctx     context.Context
-	version int64
+	t   *testing.T
+	h   *handler
+	ctx context.Context
 }
 
 func newBindingTester(t *testing.T) *bindingTester {
@@ -217,18 +231,19 @@ func newBindingTester(t *testing.T) *bindingTester {
 	return &bindingTester{t: t, h: h, ctx: ctx}
 }
 
-// send records one heartbeat request carrying the given workers' heartbeats, with the next version.
+// send records one heartbeat request carrying the given workers' heartbeats.
 func (b *bindingTester) send(heartbeats ...*workerpb.WorkerHeartbeat) error {
 	b.t.Helper()
-	b.version++
-	_, err := b.sendVersion(b.version, heartbeats...)
+	request := newGroupHeartbeatRequest("group")
+	request.FrontendRequest.WorkerHeartbeat = heartbeats
+	_, err := b.h.RecordHeartbeat(b.ctx, request)
 	return err
 }
 
-func (b *bindingTester) sendVersion(version int64, heartbeats ...*workerpb.WorkerHeartbeat) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+func (b *bindingTester) sendToken(token []byte, heartbeats ...*workerpb.WorkerHeartbeat) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 	b.t.Helper()
 	request := newGroupHeartbeatRequest("group")
-	request.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: version}
+	request.FrontendRequest.Version = &workerpb.HeartbeatVersion{LastAckToken: token}
 	request.FrontendRequest.WorkerHeartbeat = heartbeats
 	response, err := b.h.RecordHeartbeat(b.ctx, request)
 	return response.GetFrontendResponse(), err

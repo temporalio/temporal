@@ -44,6 +44,43 @@ func (this *WorkerGroupState) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type HeartbeatAckToken to the protobuf v3 wire format
+func (val *HeartbeatAckToken) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type HeartbeatAckToken from the protobuf v3 wire format
+func (val *HeartbeatAckToken) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *HeartbeatAckToken) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two HeartbeatAckToken values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *HeartbeatAckToken) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *HeartbeatAckToken
+	switch t := that.(type) {
+	case *HeartbeatAckToken:
+		that1 = t
+	case HeartbeatAckToken:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 var (
 	WorkerGroupStatus_shorthandValue = map[string]int32{
 		"Unspecified": 0,
