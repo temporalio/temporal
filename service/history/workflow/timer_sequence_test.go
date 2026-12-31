@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -1604,4 +1605,109 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_FirstScheduledTime() 
 			Attempt:      activityInfo.Attempt,
 		},
 	}, timerSequenceIDs)
+}
+
+func BenchmarkCreateNextActivityTimer(b *testing.B) {
+	for _, n := range []int{1, 10, 500, 2000} {
+		b.Run(fmt.Sprintf("pending=%d", n), func(b *testing.B) {
+			activities := make(map[int64]*persistencespb.ActivityInfo, n)
+			for i := range n {
+				id := int64(i + 2)
+				start := timestamppb.New(time.Unix(1700000000, int64(i)*1000000))
+				activities[id] = &persistencespb.ActivityInfo{
+					ScheduledEventId:       id,
+					StartedEventId:         id + int64(n),
+					ScheduledTime:          start,
+					StartedTime:            start,
+					ScheduleToCloseTimeout: timestamp.DurationFromSeconds(7200),
+					StartToCloseTimeout:    timestamp.DurationFromSeconds(1800),
+					HeartbeatTimeout:       timestamp.DurationFromSeconds(300),
+					Attempt:                1,
+				}
+			}
+			// Model a transaction where the earliest timer already has a task.
+			activities[2].TimerTaskStatus = TimerTaskStatusCreatedHeartbeat
+			sequence := NewTimerSequence(&MutableStateImpl{
+				pendingActivityInfoIDs: activities,
+				executionInfo:          &persistencespb.WorkflowExecutionInfo{},
+			})
+			b.ReportAllocs()
+			for b.Loop() {
+				if created, err := sequence.CreateNextActivityTimer(); created || err != nil {
+					b.Fatalf("unexpected timer creation: created=%v err=%v", created, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNextActivityTimerMatchesSortedSequence(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1700000000, 0)
+	paused := func() *persistencespb.ActivityInfo {
+		return &persistencespb.ActivityInfo{
+			ScheduledEventId:       2,
+			ScheduledTime:          timestamppb.New(now),
+			ScheduleToStartTimeout: timestamp.DurationFromSeconds(1),
+			Paused:                 true,
+		}
+	}
+	tiedDeadlines := func() map[int64]*persistencespb.ActivityInfo {
+		// Both activities and both timeout types on activity 3 share a deadline.
+		return map[int64]*persistencespb.ActivityInfo{
+			2: paused(),
+			3: {
+				ScheduledEventId:    3,
+				ScheduledTime:       timestamppb.New(now),
+				StartedEventId:      5,
+				StartedTime:         timestamppb.New(now),
+				StartToCloseTimeout: timestamp.DurationFromSeconds(10),
+				HeartbeatTimeout:    timestamp.DurationFromSeconds(10),
+				TimerTaskStatus:     TimerTaskStatusCreatedStartToClose,
+				Attempt:             2,
+			},
+			4: {
+				ScheduledEventId:       4,
+				ScheduledTime:          timestamppb.New(now),
+				ScheduleToStartTimeout: timestamp.DurationFromSeconds(10),
+				Attempt:                1,
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		activities func() map[int64]*persistencespb.ActivityInfo
+	}{
+		{"empty", func() map[int64]*persistencespb.ActivityInfo {
+			return map[int64]*persistencespb.ActivityInfo{}
+		}},
+		{"paused", func() map[int64]*persistencespb.ActivityInfo {
+			return map[int64]*persistencespb.ActivityInfo{2: paused()}
+		}},
+		{"tied deadlines", tiedDeadlines},
+		{"heartbeat update", func() map[int64]*persistencespb.ActivityInfo {
+			activities := tiedDeadlines()
+			activities[3].StartToCloseTimeout = timestamp.DurationFromSeconds(30)
+			activities[3].LastHeartbeatUpdateTime = timestamppb.New(now.Add(5 * time.Second))
+			return activities
+		}},
+		{"unpaused", func() map[int64]*persistencespb.ActivityInfo {
+			activities := tiedDeadlines()
+			activities[2].Paused = false
+			return activities
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sequence := NewTimerSequence(&MutableStateImpl{pendingActivityInfoIDs: tc.activities()})
+			want := sequence.LoadAndSortActivityTimers()
+			got, found := sequence.nextActivityTimer()
+			require.Equal(t, len(want) > 0, found)
+			if found {
+				require.Equal(t, want[0], got)
+			}
+		})
+	}
 }
