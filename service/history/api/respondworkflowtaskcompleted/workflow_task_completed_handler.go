@@ -75,6 +75,7 @@ type (
 		updateRegistry                      update.Registry
 		pendingWorkerCommandsByControlQueue map[string][]*workerpb.WorkerCommand // Batched worker commands by control queue
 		eagerActivityCandidates             []eagerActivityCandidate
+		localExecution                      *localExecutionCommands
 
 		// validation
 		attrValidator                  *api.CommandAttrValidator
@@ -212,6 +213,16 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 		}
 	}
 
+	if handler.localExecution != nil {
+		mutation, err := handler.finishLocalExecution()
+		if err != nil || handler.stopProcessing {
+			return nil, err
+		}
+		if mutation != nil {
+			mutations = append(mutations, mutation)
+		}
+	}
+
 	eagerActivityMutations, err := handler.handleEagerActivityCandidates(ctx)
 	if err != nil || handler.stopProcessing {
 		return nil, err
@@ -285,12 +296,13 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	var response *handleCommandResponse
 	var historyEvent *historypb.HistoryEvent
 	var err error
+	var localExecutionOutcome bool
 
 	// TODO: ideally history events should not be exposed here. We should be passing the command
 	// all the way down but it requires a bigger refactor of the mutable state interface.
 	switch command.GetCommandType() {
 	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
-		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes())
+		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), false, time.Time{})
 
 	case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 		historyEvent, err = handler.handleCommandCompleteWorkflow(ctx, command.GetCompleteWorkflowExecutionCommandAttributes())
@@ -308,7 +320,27 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent, err = handler.handleCommandRequestCancelActivity(ctx, command.GetRequestCancelActivityTaskCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
-		historyEvent, err = handler.handleCommandCancelTimer(ctx, command.GetCancelTimerCommandAttributes())
+		historyEvent, err = handler.cancelTimer(ctx, command.GetCancelTimerCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED:
+		historyEvent, err = handler.handleCommandScheduleLocalExecutionActivity(ctx, command.GetLocalExecutionActivityScheduledCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
+		historyEvent, err = handler.handleCommandRequestCancelLocalExecutionActivity(command.GetRequestCancelLocalExecutionActivityCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED:
+		historyEvent, err = handler.handleCommandResolveLocalExecutionActivity(command.GetLocalExecutionActivityResolvedCommandAttributes())
+		localExecutionOutcome = true
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED:
+		historyEvent, err = handler.handleCommandStartLocalExecutionTimer(command.GetLocalExecutionTimerStartedCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED:
+		historyEvent, err = handler.handleCommandFireLocalExecutionTimer(command.GetLocalExecutionTimerFiredCommandAttributes())
+		localExecutionOutcome = true
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED:
+		historyEvent, err = handler.handleCommandCancelLocalExecutionTimer(ctx, command.GetLocalExecutionTimerCanceledCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
 		historyEvent, err = handler.handleCommandRecordMarker(ctx, command.GetRecordMarkerCommandAttributes())
@@ -379,6 +411,12 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		return nil, err
 	}
 
+	if localExecutionOutcome && historyEvent != nil {
+		historyEvent.ActivationIndex = command.ActivationIndex
+		if command.ActivationIndex == nil {
+			handler.localExecution.undeliveredOutcome = true
+		}
+	}
 	if historyEvent != nil && command.UserMetadata != nil {
 		historyEvent.UserMetadata = command.UserMetadata
 	}
@@ -467,6 +505,8 @@ func (handler *workflowTaskCompletedHandler) handleCommandProtocolMessage(
 func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	ctx context.Context,
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
+	local bool,
+	eventTime time.Time,
 ) (*historypb.HistoryEvent, *handleCommandResponse, error) {
 	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceID := namespace.ID(executionInfo.NamespaceId)
@@ -543,15 +583,21 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	newVersioningUsed := handler.mutableState.GetExecutionInfo().GetAssignedBuildId() != ""
 	versioningUsed := oldVersioningUsed || newVersioningUsed
 
-	// Enable eager activity start if dynamic config enables it and either 1. workflow doesn't use versioning,
-	// or 2. workflow uses versioning and activity intends to use a compatible version (since a
+	// Enable eager Activity start if the namespace enables eager Activities or Local Execution and either
+	// 1. the workflow doesn't use versioning, or 2. the Activity uses a compatible version (since a
 	// worker is obviously compatible with itself and we are okay dispatching an eager task knowing that there may be a
 	// newer "default" compatible version).
 	// Note that if `UseWorkflowBuildId` is false, it implies that the activity should run on the "default" version
 	// for the task queue.
-	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
-		(!versioningUsed || attr.UseWorkflowBuildId)
+	eagerStartActivity := attr.GetRequestEagerExecution() &&
+		(handler.config.EnableActivityEagerExecution(namespaceName) ||
+			handler.config.EnableLocalWorkflowExecution(namespaceName)) &&
+		(!versioningUsed || attr.GetUseWorkflowBuildId())
 
+	if local && (attr.GetRequestEagerExecution() || attr.GetTaskQueue().GetName() != executionInfo.GetTaskQueue() ||
+		(versioningUsed && !attr.GetUseWorkflowBuildId())) {
+		return nil, nil, handler.badLocalExecution("Activity routing is not eligible for local execution")
+	}
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
 	bypassActivityTaskGeneration := eagerStartActivity
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
@@ -559,11 +605,17 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		eagerStartActivity = false
 	}
 
-	event, _, err := handler.mutableState.AddActivityTaskScheduledEvent(
-		handler.workflowTaskCompletedID,
-		attr,
-		bypassActivityTaskGeneration,
-	)
+	var event *historypb.HistoryEvent
+	var err error
+	if local {
+		event, _, err = handler.mutableState.AddLocalExecutionActivityTaskScheduledEvent(
+			handler.workflowTaskCompletedID, attr, eventTime,
+		)
+	} else {
+		event, _, err = handler.mutableState.AddActivityTaskScheduledEvent(
+			handler.workflowTaskCompletedID, attr, bypassActivityTaskGeneration,
+		)
+	}
 	if err != nil {
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
 	}

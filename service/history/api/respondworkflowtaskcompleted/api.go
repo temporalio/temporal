@@ -404,6 +404,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	var (
 		wtFailedCause               *workflowTaskFailedCause
 		activityNotStartedCancelled bool
+		undeliveredLocalOutcome     bool
 		newMutableState             historyi.MutableState
 		responseMutations           []workflowTaskResponseMutation
 	)
@@ -444,6 +445,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				"auto-upgrade versioning behavior is not supported on single-session workers: set the pinned behavior on "+
 					"the workflow or the worker's default, or remove the workflow's auto-upgrade versioning override"),
 			false)
+	} else if localExecution, rejection := prepareLocalExecution(
+		commands, currentWorkflowTask, completedEvent, ms,
+	); rejection != nil {
+		wtFailedCause = rejection
 	} else {
 		namespace := namespaceEntry.Name()
 		workflowSizeChecker := newWorkflowSizeChecker(
@@ -489,6 +494,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			handler.versionCache,
 		)
 
+		workflowTaskHandler.localExecution = localExecution
 		if responseMutations, err = workflowTaskHandler.handleCommands(
 			ctx,
 			commands,
@@ -526,6 +532,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 		// failMessage is not used by workflowTaskHandlerCallbacks
 		activityNotStartedCancelled = workflowTaskHandler.activityNotStartedCancelled
+		if localExecution != nil {
+			undeliveredLocalOutcome = localExecution.undeliveredOutcome
+		}
 		// continueAsNewTimerTasks is not used by workflowTaskHandlerCallbacks
 
 		newMutableState = workflowTaskHandler.newMutableState
@@ -607,6 +616,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			wtFailedShouldCreateNewTask ||
 			hasBufferedEventsOrMessages ||
 			activityNotStartedCancelled ||
+			undeliveredLocalOutcome ||
 			// If the workflow has an ongoing transition to another deployment version, we should ensure
 			// it has a pending wft so it does not remain in the transition phase for long.
 			ms.GetDeploymentTransition() != nil ||
@@ -1055,6 +1065,7 @@ func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse
 		StartedTime:                matchingResp.StartedTime,
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
+		LocalWorkflowExecution:     matchingResp.LocalWorkflowExecution,
 	}
 
 	return resp, nil

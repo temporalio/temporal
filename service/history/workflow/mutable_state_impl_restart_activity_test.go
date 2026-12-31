@@ -269,6 +269,40 @@ func (s *retryActivitySuite) TestRetryActivity_next_retry_delay_should_override_
 	s.assertTruncateFailureCalled()
 }
 
+func (s *retryActivitySuite) TestRetryActivity_with_failure_time_should_schedule_from_failure_time() {
+	s.mutableState.timeSource = s.timeSource
+	taskGeneratorMock := NewMockTaskGenerator(s.controller)
+	taskGeneratorMock.EXPECT().GenerateActivityRetryTasks(s.activity)
+	s.mutableState.taskGenerator = taskGeneratorMock
+	failureTime := s.timeSource.Now().Add(-10 * time.Second)
+
+	state, err := s.mutableState.RetryActivity(s.activity, s.failure, historyi.WithFailureTime(failureTime))
+
+	s.Require().NoError(err)
+	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, state)
+	s.Equal(failureTime.Add(time.Second).UTC(), s.activity.ScheduledTime.AsTime(), "retry should be scheduled from the failure time")
+}
+
+func (s *retryActivitySuite) TestRetryActivity_with_failure_time_should_check_expiration_at_failure_time() {
+	s.mutableState.timeSource = s.timeSource
+	expiration := s.activity.RetryExpirationTime.AsTime()
+	s.Require().False(expiration.IsZero())
+	previous := s.timeSource.Now()
+	s.timeSource.Update(expiration.Add(time.Minute))
+	defer s.timeSource.Update(previous)
+
+	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	s.Require().NoError(err)
+	s.Equal(enumspb.RETRY_STATE_TIMEOUT, state, "retry from the current time is past the expiration")
+
+	taskGeneratorMock := NewMockTaskGenerator(s.controller)
+	taskGeneratorMock.EXPECT().GenerateActivityRetryTasks(s.activity)
+	s.mutableState.taskGenerator = taskGeneratorMock
+	state, err = s.mutableState.RetryActivity(s.activity, s.failure, historyi.WithFailureTime(expiration.Add(-10*time.Second)))
+	s.Require().NoError(err)
+	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, state, "a failure before the expiration can still retry")
+}
+
 func (s *retryActivitySuite) TestRetryActivity_when_no_next_backoff_interval_should_fail() {
 	taskGeneratorMock := NewMockTaskGenerator(s.controller)
 	s.mutableState.taskGenerator = taskGeneratorMock

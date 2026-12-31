@@ -84,8 +84,13 @@ func (b *EventStore) LastEventVersion() (int64, bool) {
 	return common.EmptyVersion, false
 }
 
-func (b *EventStore) add(
+func (b *EventStore) add(event *historypb.HistoryEvent) (*historypb.HistoryEvent, int64) {
+	return b.addWithPlacement(event, false)
+}
+
+func (b *EventStore) addWithPlacement(
 	event *historypb.HistoryEvent,
+	bypassBuffering bool,
 ) (*historypb.HistoryEvent, int64) {
 	b.assertMutable()
 	if b.workflowFinished {
@@ -96,11 +101,14 @@ func (b *EventStore) add(
 	}
 
 	batchID := common.EmptyEventID
-	if b.bufferEvent(event.GetEventType()) {
+	if !bypassBuffering && b.bufferEvent(event.GetEventType()) {
 		event.EventId = common.BufferedEventID
 		b.memBufferBatch = append(b.memBufferBatch, event)
 	} else {
 		event.EventId = b.AllocateEventID()
+		if bypassBuffering {
+			b.wireEventIDs([]*historypb.HistoryEvent{event})
+		}
 		b.appendToLatestBatch(event)
 		batchID = b.memLatestBatch[0].EventId
 	}

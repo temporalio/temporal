@@ -158,8 +158,9 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
-		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0)
+		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0, EventWriteOptions{})
 		hb.workflowFinished = true
 		hb.FlushBufferToCurrentBatch()
 		if hb.memBufferBatch != nil || hb.dbBufferBatch != nil {
@@ -203,12 +204,13 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
 		if len(hb.memLatestBatch) != 1 {
 			t.Errorf("expected 1 event in memLatestBatch got %d", len(hb.memLatestBatch))
 		}
 		// add event to memBufferBatch
-		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0)
+		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0, EventWriteOptions{})
 		if len(hb.memBufferBatch) != 1 {
 			t.Errorf("expected 1 event in memBufferBatch got %d", len(hb.memBufferBatch))
 		}
@@ -314,13 +316,14 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 
 	t.Run("when there is ACTIVITY_TASK_COMPLETED event will move it to the end", func(t *testing.T) {
 		hb := newHistoryBuilderFromConfig(builderConfig{nextEventId: 12})
-		hb.AddActivityTaskCompletedEvent(14, 13, "activity-completed", nil, defaultNamespace)
+		hb.AddActivityTaskCompletedEvent(14, 13, "activity-completed", nil, defaultNamespace, EventWriteOptions{})
 		hb.AddActivityTaskScheduledEvent(
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
-		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0)
+		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0, EventWriteOptions{})
 		hb.FlushBufferToCurrentBatch()
 		if len(hb.memLatestBatch) != 3 {
 			t.Fatalf("wrong length of memLatestBatch after Flush expected 3 got %d", len(hb.memLatestBatch))
@@ -364,13 +367,15 @@ func TestHistoryBuilder_Finish(t *testing.T) {
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
 		hb.AddActivityTaskScheduledEvent(
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
-		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0)
+		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0, EventWriteOptions{})
 		result, err := hb.Finish(false)
 		if err != nil {
 			t.Fatal(err)
@@ -409,13 +414,15 @@ func TestHistoryBuilder_GetAndRemoveTimerFireEvent(t *testing.T) {
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
 		hb.AddActivityTaskScheduledEvent(
 			32,
 			&commandpb.ScheduleActivityTaskCommandAttributes{},
 			defaultNamespace,
+			EventWriteOptions{},
 		)
-		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0)
+		hb.AddActivityTaskStartedEvent(42, 1, "request-id-1", "identity-1", nil, nil, 0, EventWriteOptions{})
 		memBufferSize := len(hb.memBufferBatch)
 		dbBufferSize := len(hb.dbBufferBatch)
 
@@ -434,9 +441,9 @@ func TestHistoryBuilder_GetAndRemoveTimerFireEvent(t *testing.T) {
 
 	t.Run("should remove only the matching timer event from memBufferBatch", func(t *testing.T) {
 		hb := newHistoryBuilderFromConfig(builderConfig{nextEventId: 50})
-		hb.AddTimerFiredEvent(32, "timer-1")
-		hb.AddTimerFiredEvent(32, "timer-2")
-		hb.AddTimerFiredEvent(32, "timer-3")
+		hb.AddTimerFiredEvent(32, "timer-1", EventWriteOptions{})
+		hb.AddTimerFiredEvent(32, "timer-2", EventWriteOptions{})
+		hb.AddTimerFiredEvent(32, "timer-3", EventWriteOptions{})
 		result := hb.GetAndRemoveTimerFireEvent("timer-2")
 		assertTimerExpiredEventForId(result, "timer-2")
 		if len(hb.memBufferBatch) != 2 {
@@ -1327,7 +1334,7 @@ func (s *sutTestingAdapter) AddWorkflowExecutionStartedEvent(_ ...eventConfig) *
 }
 
 func (s *sutTestingAdapter) AddWorkflowTaskStartedEvent(_ ...eventConfig) *historypb.HistoryEvent {
-	return s.HistoryBuilder.AddWorkflowTaskStartedEvent(64, "request-1", "identity-1", s.today, false, 100, nil, 0, nil, true, nil)
+	return s.HistoryBuilder.AddWorkflowTaskStartedEvent(64, "request-1", "identity-1", s.today, false, 100, nil, 0, nil, true, nil, false)
 }
 
 func (s *sutTestingAdapter) AddWorkflowTaskCompletedEvent(_ ...eventConfig) *historypb.HistoryEvent {
@@ -1354,6 +1361,7 @@ func (s *sutTestingAdapter) AddActivityTaskFailedEvent(optionalConfig ...eventCo
 		enumspb.RETRY_STATE_IN_PROGRESS,
 		"identity-1",
 		defaultNamespace,
+		EventWriteOptions{},
 	)
 }
 
@@ -1362,6 +1370,7 @@ func (s *sutTestingAdapter) AddActivityTaskScheduledEvent(_ ...eventConfig) *his
 		64,
 		&commandpb.ScheduleActivityTaskCommandAttributes{},
 		defaultNamespace,
+		EventWriteOptions{},
 	)
 	return event
 }
@@ -1389,17 +1398,17 @@ func (s *sutTestingAdapter) AddWorkflowTaskScheduledEvent(_ ...eventConfig) *his
 
 func (s *sutTestingAdapter) AddActivityTaskStartedEvent(optionalConfig ...eventConfig) *historypb.HistoryEvent {
 	config := getConfigOrDefault(optionalConfig)
-	return s.HistoryBuilder.AddActivityTaskStartedEvent(config.scheduledId, 1, "request-1", "identity-1", nil, nil, 0)
+	return s.HistoryBuilder.AddActivityTaskStartedEvent(config.scheduledId, 1, "request-1", "identity-1", nil, nil, 0, EventWriteOptions{})
 }
 
 func (s *sutTestingAdapter) AddActivityTaskCompletedEvent(optionalConfig ...eventConfig) *historypb.HistoryEvent {
 	config := getConfigOrDefault(optionalConfig)
-	return s.HistoryBuilder.AddActivityTaskCompletedEvent(config.scheduledId, config.scheduledId, "identity-1", nil, defaultNamespace)
+	return s.HistoryBuilder.AddActivityTaskCompletedEvent(config.scheduledId, config.scheduledId, "identity-1", nil, defaultNamespace, EventWriteOptions{})
 }
 
 func (s *sutTestingAdapter) AddActivityTaskTimedOutEvent(optionalConfig ...eventConfig) *historypb.HistoryEvent {
 	config := getConfigOrDefault(optionalConfig)
-	return s.HistoryBuilder.AddActivityTaskTimedOutEvent(config.scheduledId, config.startedId, nil, enumspb.RETRY_STATE_IN_PROGRESS)
+	return s.HistoryBuilder.AddActivityTaskTimedOutEvent(config.scheduledId, config.startedId, nil, enumspb.RETRY_STATE_IN_PROGRESS, EventWriteOptions{})
 }
 
 func (s *sutTestingAdapter) AddCompletedWorkflowEvent(_ ...eventConfig) *historypb.HistoryEvent {
@@ -1448,11 +1457,11 @@ func (s *sutTestingAdapter) AddContinuedAsNewEvent(_ ...eventConfig) *historypb.
 
 func (s *sutTestingAdapter) AddTimerStartedEvent(_ ...eventConfig) *historypb.HistoryEvent {
 	attrs := &commandpb.StartTimerCommandAttributes{}
-	return s.HistoryBuilder.AddTimerStartedEvent(64, attrs)
+	return s.HistoryBuilder.AddTimerStartedEvent(64, attrs, EventWriteOptions{})
 }
 
 func (s *sutTestingAdapter) AddTimerFiredEvent(_ ...eventConfig) *historypb.HistoryEvent {
-	return s.HistoryBuilder.AddTimerFiredEvent(64, "timer-1")
+	return s.HistoryBuilder.AddTimerFiredEvent(64, "timer-1", EventWriteOptions{})
 }
 
 func (s *sutTestingAdapter) AddActivityTaskCancelRequestedEvent(optionalConfig ...eventConfig) *historypb.HistoryEvent {
@@ -1468,6 +1477,7 @@ func (s *sutTestingAdapter) AddActivityTaskCanceledEvent(optionalConfig ...event
 		37,
 		nil,
 		"identity-1",
+		EventWriteOptions{},
 	)
 }
 

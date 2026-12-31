@@ -4076,10 +4076,11 @@ func (ms *MutableStateImpl) ApplyWorkflowTaskStartedEvent(
 	versioningStamp *commonpb.WorkerVersionStamp,
 	redirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
+	localWorkflowExecution bool,
 ) (*historyi.WorkflowTaskInfo, error) {
 	return ms.workflowTaskManager.ApplyWorkflowTaskStartedEvent(workflowTask, version, scheduledEventID,
 		startedEventID, requestID, timestamp, suggestContinueAsNew, historySizeBytes, versioningStamp, redirectCounter,
-		suggestContinueAsNewReasons)
+		suggestContinueAsNewReasons, localWorkflowExecution)
 }
 
 // TODO (alex-update): 	Transient needs to be renamed to "TransientOrSpeculative"
@@ -4706,6 +4707,27 @@ func (ms *MutableStateImpl) AddActivityTaskScheduledEvent(
 	command *commandpb.ScheduleActivityTaskCommandAttributes,
 	bypassTaskGeneration bool,
 ) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error) {
+	return ms.addActivityTaskScheduledEvent(
+		workflowTaskCompletedEventID, command, bypassTaskGeneration, historybuilder.EventWriteOptions{},
+	)
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionActivityTaskScheduledEvent(
+	workflowTaskCompletedEventID int64,
+	command *commandpb.ScheduleActivityTaskCommandAttributes,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error) {
+	return ms.addActivityTaskScheduledEvent(
+		workflowTaskCompletedEventID, command, true, historybuilder.EventWriteOptions{EventTime: eventTime},
+	)
+}
+
+func (ms *MutableStateImpl) addActivityTaskScheduledEvent(
+	workflowTaskCompletedEventID int64,
+	command *commandpb.ScheduleActivityTaskCommandAttributes,
+	bypassTaskGeneration bool,
+	opts historybuilder.EventWriteOptions,
+) (*historypb.HistoryEvent, *persistencespb.ActivityInfo, error) {
 	opTag := tag.WorkflowActionActivityTaskScheduled
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, nil, err
@@ -4719,7 +4741,7 @@ func (ms *MutableStateImpl) AddActivityTaskScheduledEvent(
 		return nil, nil, ms.createCallerError(opTag, "ActivityID: "+command.GetActivityId())
 	}
 
-	event, batchID := ms.hBuilder.AddActivityTaskScheduledEvent(workflowTaskCompletedEventID, command, ms.namespaceEntry.Name())
+	event, batchID := ms.hBuilder.AddActivityTaskScheduledEvent(workflowTaskCompletedEventID, command, ms.namespaceEntry.Name(), opts)
 	ai, err := ms.ApplyActivityTaskScheduledEvent(batchID, event)
 	// TODO merge active & passive task generation
 	if !bypassTaskGeneration {
@@ -4821,6 +4843,7 @@ func (ms *MutableStateImpl) addPendingActivityInfo(ai *persistencespb.ActivityIn
 func (ms *MutableStateImpl) addStartedEventForTransientActivity(
 	scheduledEventID int64,
 	versioningStamp *commonpb.WorkerVersionStamp,
+	outcomeOptions historybuilder.EventWriteOptions,
 ) error {
 	ai, ok := ms.GetActivityInfo(scheduledEventID)
 	if !ok || ai.StartedEventId != common.TransientEventID {
@@ -4844,7 +4867,10 @@ func (ms *MutableStateImpl) addStartedEventForTransientActivity(
 		}
 	}
 
-	// activity task was started (as transient event), we need to add it now.
+	startOptions := outcomeOptions
+	if startedTime := ai.GetStartedTime(); startedTime != nil {
+		startOptions.EventTime = startedTime.AsTime()
+	}
 	event := ms.hBuilder.AddActivityTaskStartedEvent(
 		scheduledEventID,
 		ai.Attempt,
@@ -4853,11 +4879,8 @@ func (ms *MutableStateImpl) addStartedEventForTransientActivity(
 		ai.RetryLastFailure,
 		versioningStamp,
 		ai.GetUseWorkflowBuildIdInfo().GetLastRedirectCounter(),
+		startOptions,
 	)
-	if ai.StartedTime != nil {
-		// overwrite started event time to the one recorded in ActivityInfo
-		event.EventTime = ai.StartedTime
-	}
 	return ms.ApplyActivityTaskStartedEvent(event)
 }
 
@@ -4871,6 +4894,40 @@ func (ms *MutableStateImpl) AddActivityTaskStartedEvent(
 	redirectInfo *taskqueuespb.BuildIdRedirectInfo,
 	workerControlTaskQueue string,
 	startedClock *clockspb.VectorClock,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskStartedEvent(
+		ai, scheduledEventID, requestID, identity, versioningStamp, deployment, redirectInfo,
+		workerControlTaskQueue, startedClock, historybuilder.EventWriteOptions{},
+	)
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionActivityTaskStartedEvent(
+	ai *persistencespb.ActivityInfo,
+	requestID string,
+	identity string,
+	versioningStamp *commonpb.WorkerVersionStamp,
+	workerControlTaskQueue string,
+	startedClock *clockspb.VectorClock,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskStartedEvent(
+		ai, ai.GetScheduledEventId(), requestID, identity, versioningStamp, nil, nil,
+		workerControlTaskQueue, startedClock,
+		historybuilder.WithoutBuffering(eventTime),
+	)
+}
+
+func (ms *MutableStateImpl) addActivityTaskStartedEvent(
+	ai *persistencespb.ActivityInfo,
+	scheduledEventID int64,
+	requestID string,
+	identity string,
+	versioningStamp *commonpb.WorkerVersionStamp,
+	deployment *deploymentpb.Deployment,
+	redirectInfo *taskqueuespb.BuildIdRedirectInfo,
+	workerControlTaskQueue string,
+	startedClock *clockspb.VectorClock,
+	opts historybuilder.EventWriteOptions,
 ) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionActivityTaskStarted
 	err := ms.checkMutability(opTag)
@@ -4915,6 +4972,7 @@ func (ms *MutableStateImpl) AddActivityTaskStartedEvent(
 			ai.RetryLastFailure,
 			versioningStamp,
 			redirectCounter,
+			opts,
 		)
 		if err := ms.ApplyActivityTaskStartedEvent(event); err != nil {
 			return nil, err
@@ -4938,7 +4996,11 @@ func (ms *MutableStateImpl) AddActivityTaskStartedEvent(
 		activityInfo.StartedEventId = common.TransientEventID
 		activityInfo.StartVersion = ms.GetCurrentVersion()
 		activityInfo.RequestId = requestID
-		activityInfo.StartedTime = timestamppb.New(ms.timeSource.Now())
+		startedTime := opts.EventTime
+		if startedTime.IsZero() {
+			startedTime = ms.Now()
+		}
+		activityInfo.StartedTime = timestamppb.New(startedTime)
 		activityInfo.StartedIdentity = identity
 		return nil
 	}); err != nil {
@@ -5002,6 +5064,24 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 	startedEventID int64,
 	request *workflowservice.RespondActivityTaskCompletedRequest,
 ) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskCompletedEvent(scheduledEventID, startedEventID, request, historybuilder.EventWriteOptions{})
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionActivityTaskCompletedEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	request *workflowservice.RespondActivityTaskCompletedRequest,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskCompletedEvent(scheduledEventID, startedEventID, request, historybuilder.WithoutBuffering(eventTime))
+}
+
+func (ms *MutableStateImpl) addActivityTaskCompletedEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	request *workflowservice.RespondActivityTaskCompletedRequest,
+	opts historybuilder.EventWriteOptions,
+) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionActivityTaskCompleted
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, err
@@ -5017,7 +5097,7 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 		return nil, ms.createInternalServerError(opTag)
 	}
 
-	if err := ms.addStartedEventForTransientActivity(scheduledEventID, request.WorkerVersion); err != nil {
+	if err := ms.addStartedEventForTransientActivity(scheduledEventID, request.GetWorkerVersion(), opts); err != nil { //nolint:staticcheck // SA1019: Support legacy Build ID-based versioning.
 		return nil, err
 	}
 	event := ms.hBuilder.AddActivityTaskCompletedEvent(
@@ -5026,6 +5106,7 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 		request.Identity,
 		request.Result,
 		ms.namespaceEntry.Name(),
+		opts,
 	)
 	if err := ms.ApplyActivityTaskCompletedEvent(event); err != nil {
 		return nil, err
@@ -5045,10 +5126,39 @@ func (ms *MutableStateImpl) ApplyActivityTaskCompletedEvent(
 func (ms *MutableStateImpl) AddActivityTaskFailedEvent(
 	scheduledEventID int64,
 	startedEventID int64,
-	failure *failurepb.Failure,
+	activityFailure *failurepb.Failure,
 	retryState enumspb.RetryState,
 	identity string,
 	versioningStamp *commonpb.WorkerVersionStamp,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskFailedEvent(
+		scheduledEventID, startedEventID, activityFailure, retryState, identity, versioningStamp,
+		historybuilder.EventWriteOptions{},
+	)
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionActivityTaskFailedEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	activityFailure *failurepb.Failure,
+	retryState enumspb.RetryState,
+	identity string,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskFailedEvent(
+		scheduledEventID, startedEventID, activityFailure, retryState, identity, nil,
+		historybuilder.WithoutBuffering(eventTime),
+	)
+}
+
+func (ms *MutableStateImpl) addActivityTaskFailedEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	activityFailure *failurepb.Failure,
+	retryState enumspb.RetryState,
+	identity string,
+	versioningStamp *commonpb.WorkerVersionStamp,
+	opts historybuilder.EventWriteOptions,
 ) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionActivityTaskFailed
 	if err := ms.checkMutability(opTag); err != nil {
@@ -5065,16 +5175,17 @@ func (ms *MutableStateImpl) AddActivityTaskFailedEvent(
 		return nil, ms.createInternalServerError(opTag)
 	}
 
-	if err := ms.addStartedEventForTransientActivity(scheduledEventID, versioningStamp); err != nil {
+	if err := ms.addStartedEventForTransientActivity(scheduledEventID, versioningStamp, opts); err != nil {
 		return nil, err
 	}
 	event := ms.hBuilder.AddActivityTaskFailedEvent(
 		scheduledEventID,
 		startedEventID,
-		failure,
+		activityFailure,
 		retryState,
 		identity,
 		ms.namespaceEntry.Name(),
+		opts,
 	)
 	if err := ms.ApplyActivityTaskFailedEvent(event); err != nil {
 		return nil, err
@@ -5097,6 +5208,32 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 	timeoutFailure *failurepb.Failure,
 	retryState enumspb.RetryState,
 ) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskTimedOutEvent(
+		scheduledEventID, startedEventID, timeoutFailure, retryState,
+		historybuilder.EventWriteOptions{},
+	)
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionActivityTaskTimedOutEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	timeoutFailure *failurepb.Failure,
+	retryState enumspb.RetryState,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskTimedOutEvent(
+		scheduledEventID, startedEventID, timeoutFailure, retryState,
+		historybuilder.WithoutBuffering(eventTime),
+	)
+}
+
+func (ms *MutableStateImpl) addActivityTaskTimedOutEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	timeoutFailure *failurepb.Failure,
+	retryState enumspb.RetryState,
+	opts historybuilder.EventWriteOptions,
+) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionActivityTaskTimedOut
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, err
@@ -5118,7 +5255,7 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 
 	timeoutFailure.Cause = ai.RetryLastFailure
 
-	if err := ms.addStartedEventForTransientActivity(scheduledEventID, nil); err != nil {
+	if err := ms.addStartedEventForTransientActivity(scheduledEventID, nil, opts); err != nil {
 		return nil, err
 	}
 	event := ms.hBuilder.AddActivityTaskTimedOutEvent(
@@ -5126,6 +5263,7 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 		startedEventID,
 		timeoutFailure,
 		retryState,
+		opts,
 	)
 	if err := ms.ApplyActivityTaskTimedOutEvent(event); err != nil {
 		return nil, err
@@ -5303,6 +5441,34 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 	details *commonpb.Payloads,
 	identity string,
 ) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskCanceledEvent(
+		scheduledEventID, startedEventID, latestCancelRequestedEventID, details, identity,
+		historybuilder.EventWriteOptions{},
+	)
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionActivityTaskCanceledEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	latestCancelRequestedEventID int64,
+	details *commonpb.Payloads,
+	identity string,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, error) {
+	return ms.addActivityTaskCanceledEvent(
+		scheduledEventID, startedEventID, latestCancelRequestedEventID, details, identity,
+		historybuilder.WithoutBuffering(eventTime),
+	)
+}
+
+func (ms *MutableStateImpl) addActivityTaskCanceledEvent(
+	scheduledEventID int64,
+	startedEventID int64,
+	latestCancelRequestedEventID int64,
+	details *commonpb.Payloads,
+	identity string,
+	opts historybuilder.EventWriteOptions,
+) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionActivityTaskCanceled
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, err
@@ -5328,7 +5494,7 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 		return nil, ms.createInternalServerError(opTag)
 	}
 
-	if err := ms.addStartedEventForTransientActivity(scheduledEventID, nil); err != nil {
+	if err := ms.addStartedEventForTransientActivity(scheduledEventID, nil, opts); err != nil {
 		return nil, err
 	}
 	event := ms.hBuilder.AddActivityTaskCanceledEvent(
@@ -5337,6 +5503,7 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 		latestCancelRequestedEventID,
 		details,
 		identity,
+		opts,
 	)
 	if err := ms.ApplyActivityTaskCanceledEvent(event); err != nil {
 		return nil, err
@@ -5910,6 +6077,22 @@ func (ms *MutableStateImpl) AddTimerStartedEvent(
 	workflowTaskCompletedEventID int64,
 	command *commandpb.StartTimerCommandAttributes,
 ) (*historypb.HistoryEvent, *persistencespb.TimerInfo, error) {
+	return ms.addTimerStartedEvent(workflowTaskCompletedEventID, command, historybuilder.EventWriteOptions{})
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionTimerStartedEvent(
+	workflowTaskCompletedEventID int64,
+	command *commandpb.StartTimerCommandAttributes,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, *persistencespb.TimerInfo, error) {
+	return ms.addTimerStartedEvent(workflowTaskCompletedEventID, command, historybuilder.EventWriteOptions{EventTime: eventTime})
+}
+
+func (ms *MutableStateImpl) addTimerStartedEvent(
+	workflowTaskCompletedEventID int64,
+	command *commandpb.StartTimerCommandAttributes,
+	opts historybuilder.EventWriteOptions,
+) (*historypb.HistoryEvent, *persistencespb.TimerInfo, error) {
 	opTag := tag.WorkflowActionTimerStarted
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, nil, err
@@ -5925,7 +6108,7 @@ func (ms *MutableStateImpl) AddTimerStartedEvent(
 		return nil, nil, ms.createCallerError(opTag, "TimerID: "+command.GetTimerId())
 	}
 
-	event := ms.hBuilder.AddTimerStartedEvent(workflowTaskCompletedEventID, command)
+	event := ms.hBuilder.AddTimerStartedEvent(workflowTaskCompletedEventID, command, opts)
 	ti, err := ms.ApplyTimerStartedEvent(event)
 	if err != nil {
 		return nil, nil, err
@@ -5964,6 +6147,20 @@ func (ms *MutableStateImpl) ApplyTimerStartedEvent(
 func (ms *MutableStateImpl) AddTimerFiredEvent(
 	timerID string,
 ) (*historypb.HistoryEvent, error) {
+	return ms.addTimerFiredEvent(timerID, historybuilder.EventWriteOptions{})
+}
+
+func (ms *MutableStateImpl) AddLocalExecutionTimerFiredEvent(
+	timerID string,
+	eventTime time.Time,
+) (*historypb.HistoryEvent, error) {
+	return ms.addTimerFiredEvent(timerID, historybuilder.WithoutBuffering(eventTime))
+}
+
+func (ms *MutableStateImpl) addTimerFiredEvent(
+	timerID string,
+	opts historybuilder.EventWriteOptions,
+) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionTimerFired
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, err
@@ -5979,7 +6176,7 @@ func (ms *MutableStateImpl) AddTimerFiredEvent(
 	}
 
 	// Timer is running.
-	event := ms.hBuilder.AddTimerFiredEvent(timerInfo.GetStartedEventId(), timerInfo.TimerId)
+	event := ms.hBuilder.AddTimerFiredEvent(timerInfo.GetStartedEventId(), timerInfo.TimerId, opts)
 	if err := ms.ApplyTimerFiredEvent(event); err != nil {
 		return nil, err
 	}
@@ -7279,7 +7476,14 @@ func (ms *MutableStateImpl) ApplyChildWorkflowExecutionTimedOutEvent(
 func (ms *MutableStateImpl) RetryActivity(
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
+	opts ...historyi.RetryActivityOption,
 ) (enumspb.RetryState, error) {
+	var options historyi.RetryActivityOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	failureTime := options.FailureTime
+
 	opTag := tag.WorkflowActionActivityTaskRetry
 	if err := ms.checkMutability(opTag); err != nil {
 		return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
@@ -7346,9 +7550,11 @@ func (ms *MutableStateImpl) RetryActivity(
 		retryMaxInterval = durationpb.New(*delay)
 	}
 
-	now := ms.timeSource.Now().In(time.UTC)
+	if failureTime.IsZero() {
+		failureTime = ms.Now().UTC()
+	}
 	retryBackoff, retryState := nextBackoffInterval(
-		ms.timeSource.Now().In(time.UTC),
+		failureTime,
 		ai.Attempt,
 		ai.RetryMaximumAttempts,
 		ai.RetryInitialInterval,
@@ -7362,7 +7568,7 @@ func (ms *MutableStateImpl) RetryActivity(
 	}
 
 	err := ms.updateActivityInfoForRetries(ai,
-		now.Add(retryBackoff),
+		failureTime.Add(retryBackoff),
 		ai.Attempt+1,
 		activityFailure)
 	if err != nil {
@@ -10368,6 +10574,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			SuggestContinueAsNew:        incoming.WorkflowTaskSuggestContinueAsNew,
 			SuggestContinueAsNewReasons: incoming.WorkflowTaskSuggestContinueAsNewReasons,
 			HistorySizeBytes:            incoming.WorkflowTaskHistorySizeBytes,
+			LocalWorkflowExecution:      incoming.WorkflowTaskLocalWorkflowExecution,
 			BuildId:                     incoming.WorkflowTaskBuildId,
 			BuildIdRedirectCounter:      incoming.WorkflowTaskBuildIdRedirectCounter,
 		})
@@ -10406,6 +10613,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			&info.WorkflowTaskSuggestContinueAsNew,
 			&info.WorkflowTaskSuggestContinueAsNewReasons,
 			&info.WorkflowTaskHistorySizeBytes,
+			&info.WorkflowTaskLocalWorkflowExecution,
 			&info.WorkflowTaskBuildId,
 			&info.WorkflowTaskBuildIdRedirectCounter,
 			&info.VersionHistories,

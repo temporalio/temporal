@@ -116,7 +116,8 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityBatchWithRateLimit() {
 
 func (s *EagerActivityDispatchSuite) TestEagerActivityFallsBackWhenBacklogExists() {
 	env := testcore.NewEnv(s.T(),
-		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableLocalWorkflowExecution, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, false),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingBacklogNegligibleAge, time.Duration(0)),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),

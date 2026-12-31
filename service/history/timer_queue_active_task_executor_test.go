@@ -2883,7 +2883,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessSingleActivityTimeoutTask
 			if tc.expectRetryActivity {
 				retryCall := ms.EXPECT().RetryActivity(gomock.Any(), gomock.Any())
 				if tc.clearStartedStateOnRetry {
-					retryCall.Do(func(ai *persistencespb.ActivityInfo, _ *failurepb.Failure) {
+					retryCall.Do(func(ai *persistencespb.ActivityInfo, _ *failurepb.Failure, _ ...historyi.RetryActivityOption) {
 						workflow.ClearActivityStartedState(ai)
 					})
 				}
