@@ -36,7 +36,6 @@ import (
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
-	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1894,40 +1893,75 @@ func (s *SingleSessionSuite) TestActivityWithoutPlacement() {
 	s.NoError(err)
 }
 
-/*
-TestUpdateActivityOptionsKeepsSessionRules tests that updating a pending activity's task queue keeps the rules that
-apply when it is scheduled:
- 1. Single-session worker S acquires the workflow, whose first workflow task schedules a session activity on the
-    workflow's task queue and a regular activity on another task queue.
- 2. Moving the session activity to another task queue is rejected.
- 3. Moving the regular activity onto the workflow's task queue is rejected.
-*/
+// TestUpdateActivityOptionsKeepsSessionRules verifies that queue updates enforce
+// the same single-session placement rules as scheduling.
 func (s *SingleSessionSuite) TestUpdateActivityOptionsKeepsSessionRules() {
-	var sessionActivity, regularActivity *testvars.TestVars
-	e := newSingleSessionEnv(s.T(), 10*time.Second, func(tv *testvars.TestVars) []*commandpb.Command {
-		sessionActivity, regularActivity = tv.WithActivityIDNumber(1), tv.WithActivityIDNumber(2).WithTaskQueueNumber(2)
-		session := scheduleActivityCmd(sessionActivity)
-		session.GetScheduleActivityTaskCommandAttributes().SessionOptions = &sessionpb.ActivitySessionOptions{
-			Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
-		}
-		return []*commandpb.Command{session, scheduleActivityCmd(regularActivity)}
-	})
-	moveTo := func(activity *testvars.TestVars, taskQueue *taskqueuepb.TaskQueue) error {
-		_, err := e.env.FrontendClient().UpdateActivityExecutionOptions(s.Context(), &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace: e.env.Namespace().String(), WorkflowId: e.tv.WorkflowID(), ActivityId: activity.ActivityID(),
-			ActivityOptions: &activitypb.ActivityOptions{TaskQueue: taskQueue},
-			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name"}},
+	for _, api := range updateAPIs() {
+		s.Run(api.name, func(s *SingleSessionSuite) {
+			e := startSingleSessionWorkflow(s.T(), 10*time.Second)
+			e.env.OverrideDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true)
+
+			sessionActivity := e.tv.WithActivityIDNumber(1)
+			regularActivity := e.tv.WithActivityIDNumber(2).WithTaskQueueNumber(2)
+			handoffActivity := e.tv.WithActivityIDNumber(3).WithTaskQueueNumber(2)
+			session := scheduleActivityCmd(sessionActivity)
+			session.GetScheduleActivityTaskCommandAttributes().SessionOptions = &sessionpb.ActivitySessionOptions{
+				Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
+			}
+			handoff := scheduleActivityCmd(handoffActivity)
+			handoff.GetScheduleActivityTaskCommandAttributes().HandoffOptions = &activitypb.HandoffOptions{}
+
+			s.NoError(e.pollWorkflowTaskOnS(
+				10*time.Second,
+				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return cmdsResponse(session, scheduleActivityCmd(regularActivity), handoff), nil
+				},
+			))
+
+			update := func(
+				activity *testvars.TestVars,
+				options *activitypb.ActivityOptions,
+				path string,
+			) (*activitypb.ActivityOptions, error) {
+				return api.update(
+					s.Context(),
+					e.env,
+					e.tv.WorkflowID(),
+					activity.ActivityID(),
+					options,
+					[]string{path},
+					false,
+				)
+			}
+
+			otherQueue := &activitypb.ActivityOptions{TaskQueue: regularActivity.TaskQueue()}
+			_, err := update(sessionActivity, otherQueue, "task_queue.name")
+			s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+			s.ErrorContains(err, "must use the workflow task queue")
+
+			workflowQueue := &activitypb.ActivityOptions{TaskQueue: e.tv.TaskQueue()}
+			for _, activity := range []*testvars.TestVars{regularActivity, handoffActivity} {
+				_, err = update(activity, workflowQueue, "task_queue.name")
+				s.ErrorAs(err, new(*serviceerror.InvalidArgument), activity.ActivityID())
+				s.ErrorContains(err, "require workflow-session placement")
+			}
+
+			// Clearing handoff options ignores the unselected queue and keeps the placement restriction.
+			options, err := update(handoffActivity, workflowQueue, "handoff_options")
+			s.NoError(err)
+			s.Nil(options.GetHandoffOptions())
+			s.Equal(handoffActivity.TaskQueue().GetName(), options.GetTaskQueue().GetName())
+
+			_, err = update(handoffActivity, workflowQueue, "task_queue.name")
+			s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+			s.ErrorContains(err, "require workflow-session placement")
+
+			newQueue := e.tv.WithTaskQueueNumber(3).TaskQueue()
+			options, err = update(handoffActivity, &activitypb.ActivityOptions{TaskQueue: newQueue}, "task_queue.name")
+			s.NoError(err)
+			s.Equal(newQueue.GetName(), options.GetTaskQueue().GetName())
 		})
-		return err
 	}
-
-	err := moveTo(sessionActivity, regularActivity.TaskQueue())
-	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
-	s.ErrorContains(err, "must use the workflow task queue")
-
-	err = moveTo(regularActivity, e.tv.TaskQueue())
-	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
-	s.ErrorContains(err, "require workflow-session placement")
 }
 
 // SingleSessionVersionChangeSuite tests a single-session workflow when its task queue's current version changes.

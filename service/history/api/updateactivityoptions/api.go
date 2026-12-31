@@ -192,7 +192,12 @@ func processActivityOptionsRequest(
 					return nil, nil, serviceerror.NewInvalidArgument("TaskQueue is not provided")
 				}
 				taskQueue := &taskqueuepb.TaskQueue{Name: mergeFrom.GetTaskQueue().GetName()}
-				if err := validator.ValidateActivityTaskQueue(taskQueue, mutableState.GetExecutionInfo().GetTaskQueue()); err != nil {
+				err = validator.ValidateActivityTaskQueue(
+					taskQueue,
+					mutableState.GetExecutionInfo().GetTaskQueue(),
+					mutableState.HasExclusiveBinding(),
+				)
+				if err != nil {
 					return nil, nil, err
 				}
 			}

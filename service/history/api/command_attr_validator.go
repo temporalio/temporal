@@ -10,6 +10,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm/lib/activity"
@@ -51,11 +52,6 @@ func NewCommandAttrValidator(
 		getDefaultWorkflowRetrySettings: config.DefaultWorkflowRetryPolicy,
 		enableCrossNamespaceCommands:    config.EnableCrossNamespaceCommands,
 	}
-}
-
-// ValidateActivityTaskQueue validates an updated workflow activity task queue.
-func (v *CommandAttrValidator) ValidateActivityTaskQueue(taskQueue *taskqueuepb.TaskQueue, workflowTaskQueue string) error {
-	return tqid.NormalizeAndValidateUserDefined(taskQueue, "", workflowTaskQueue, v.maxIDLengthLimit)
 }
 
 func (v *CommandAttrValidator) ValidateProtocolMessageAttributes(
@@ -146,16 +142,14 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		return failedCause, err
 	}
 
-	onWorkflowTaskQueue := attributes.GetTaskQueue().GetName() == workflowTaskQueue
-	if attributes.GetSessionOptions().GetWorkflowSession() != nil {
-		if !onWorkflowTaskQueue {
-			return failedCause, serviceerror.NewInvalidArgument("Workflow-session activities must use the workflow task queue")
-		}
-	} else if requireSessionOnWorkflowTaskQueue && onWorkflowTaskQueue {
-		// A single-session worker polls only its worker queue, so a regular activity on the workflow's task queue would
-		// run on another worker, or never if every worker on the queue is single-session. A regular activity on another
-		// task queue is not served by that worker and keeps normal routing.
-		return failedCause, serviceerror.NewInvalidArgument("Activities on the task queue of a workflow bound to a single-session worker require workflow-session placement")
+	err = validateActivitySessionPlacement(
+		attributes.GetTaskQueue().GetName(),
+		workflowTaskQueue,
+		attributes.GetSessionOptions(),
+		requireSessionOnWorkflowTaskQueue,
+	)
+	if err != nil {
+		return failedCause, err
 	}
 
 	attributes.ScheduleToCloseTimeout = opts.ScheduleToCloseTimeout
@@ -707,6 +701,24 @@ func (v *CommandAttrValidator) ValidateCommandSequence(
 	return nil
 }
 
+// ValidateActivityTaskQueue validates a queue update for an activity without workflow-session placement.
+func (v *CommandAttrValidator) ValidateActivityTaskQueue(
+	taskQueue *taskqueuepb.TaskQueue,
+	workflowTaskQueue string,
+	requireSessionOnWorkflowTaskQueue bool,
+) error {
+	if err := tqid.NormalizeAndValidateUserDefined(taskQueue, "", workflowTaskQueue, v.maxIDLengthLimit); err != nil {
+		return err
+	}
+
+	return validateActivitySessionPlacement(
+		taskQueue.GetName(),
+		workflowTaskQueue,
+		nil,
+		requireSessionOnWorkflowTaskQueue,
+	)
+}
+
 func (v *CommandAttrValidator) commandTypes(
 	commands []*commandpb.Command,
 ) []string {
@@ -715,4 +727,24 @@ func (v *CommandAttrValidator) commandTypes(
 		result[index] = command.GetCommandType().String()
 	}
 	return result
+}
+
+func validateActivitySessionPlacement(
+	activityTaskQueue string,
+	workflowTaskQueue string,
+	sessionOptions *sessionpb.ActivitySessionOptions,
+	requireSessionOnWorkflowTaskQueue bool,
+) error {
+	onWorkflowTaskQueue := activityTaskQueue == workflowTaskQueue
+	if sessionOptions.GetWorkflowSession() != nil {
+		if !onWorkflowTaskQueue {
+			return serviceerror.NewInvalidArgument("Workflow-session activities must use the workflow task queue")
+		}
+	} else if requireSessionOnWorkflowTaskQueue && onWorkflowTaskQueue {
+		// A single-session worker polls only its worker queue. A regular activity on the workflow's
+		// task queue would run on another worker or never be picked up.
+		return serviceerror.NewInvalidArgument("Activities on the task queue of a workflow bound to a single-session worker require workflow-session placement")
+	}
+
+	return nil
 }
