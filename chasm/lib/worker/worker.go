@@ -3,7 +3,6 @@
 package worker
 
 import (
-	"encoding/binary"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -121,11 +120,8 @@ func (g *WorkerGroup) recordHeartbeat(
 	if !acknowledge {
 		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 	}
-	// The token is opaque to the SDK, so it's just the version.
-	return &workflowservice.RecordWorkerHeartbeatResponse{
-		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
-		AckToken: binary.BigEndian.AppendUint64(nil, uint64(version)),
-	}, nil
+	// The handler sets the ACK token once the write is persisted.
+	return &workflowservice.RecordWorkerHeartbeatResponse{Status: enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED}, nil
 }
 
 // acceptVersion applies each worker's bindings and records version as accepted.

@@ -108,8 +108,8 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, second.GetStatus())
 	require.NotEqual(t, first.GetAckToken(), second.GetAckToken())
 
-	// An exact retry gets the same acknowledgment.
-	protorequire.ProtoEqual(t, second, send(2, removeBinding("a"), addBinding("b")))
+	// An exact retry is acknowledged again without applying its bindings again.
+	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, send(2, removeBinding("a"), addBinding("b")).GetStatus())
 	// An older version gets no acknowledgment and doesn't add "a" back.
 	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, send(1, addBinding("a")))
 	require.Equal(t, []string{"b"}, b.read("worker"))
@@ -126,6 +126,11 @@ func TestRecordHeartbeatHandlerAcceptsAnyFirstVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, response.GetStatus())
 	require.Equal(t, []string{"a"}, b.read("worker"))
+
+	// The ACK token is the group's ref.
+	ref, err := chasm.DeserializeComponentRef(response.GetAckToken())
+	require.NoError(t, err)
+	require.Equal(t, "group", ref.BusinessID)
 }
 
 func TestRecordHeartbeatHandlerAppliesActivityBindings(t *testing.T) {

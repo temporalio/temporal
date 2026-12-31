@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 )
@@ -37,5 +38,11 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 	if err != nil {
 		return nil, err
 	}
-	return &workerstatepb.RecordHeartbeatResponse{FrontendResponse: result.UpdateOutput}, nil
+	response := result.UpdateOutput
+	if response.GetStatus() == enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED {
+		// The ACK token is the group's ref after the write, which identifies the run and the state that includes this
+		// version.
+		response.AckToken = result.ExecutionRef
+	}
+	return &workerstatepb.RecordHeartbeatResponse{FrontendResponse: response}, nil
 }
