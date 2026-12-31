@@ -1,6 +1,10 @@
 package tests
 
 import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,9 +15,18 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence/faultinjection"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -23,6 +36,288 @@ type WorkflowTaskTestSuite struct {
 
 func TestWorkflowTaskTestSuite(t *testing.T) {
 	parallelsuite.Run(t, &WorkflowTaskTestSuite{})
+}
+
+// History saves the start of a sync matched workflow task, but Matching does not get the response in time.
+func (s *WorkflowTaskTestSuite) TestSyncMatchDeliversStartedWorkflowTask() {
+	for _, tc := range []struct {
+		name         string
+		responseLost bool
+		slowSave     bool // the save itself is held until Matching asks again, instead of only the response
+		saveCanceled bool // the slow save is committed, but returns an error when its context ends
+	}{
+		{name: "LateResponse"},
+		{name: "LostResponse", responseLost: true},
+		{name: "SlowSave", slowSave: true},
+		{name: "SlowSaveCanceled", slowSave: true, saveCanceled: true},
+	} {
+		s.Run(tc.name, func(s *WorkflowTaskTestSuite) {
+			opts := []testcore.TestOption{
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+			}
+			if tc.slowSave {
+				// Holding a save blocks its shard, so the test needs a cluster of its own.
+				opts = append(opts, testcore.WithHistoryShardCount(1))
+			}
+			env := testcore.NewEnv(s.T(), opts...)
+			tv := env.Tv()
+
+			// The caller of the sync match gets its answer while the response of History is held back.
+			callerAnswered := make(chan struct{})
+			callerErrCh := make(chan error, 1)
+			var callerOnce sync.Once
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName)).
+				CallWith(func(_ context.Context, result grpcfaults.Result) error {
+					callerOnce.Do(func() {
+						callerErrCh <- result.Err
+						close(callerAnswered)
+					})
+					return nil
+				})
+			var responseHeld atomic.Bool
+			if tc.slowSave {
+				var startRequests atomic.Int32
+				askedAgain := make(chan struct{})
+				env.InjectFailpoint(grpcfaults.UnaryCall.Before(), testcore.OnEndpoint(historyservice.HistoryService_RecordWorkflowTaskStarted_FullMethodName)).
+					CallWith(func(_ context.Context, _ any) error {
+						if startRequests.Add(1) == 2 {
+							close(askedAgain)
+						}
+						return nil
+					})
+				env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "UpdateWorkflowExecution").After()).
+					CallWith(func(ctx context.Context, result failpoint.Result[any]) error {
+						if result.Err != nil || !responseHeld.CompareAndSwap(false, true) {
+							return nil
+						}
+						if tc.saveCanceled {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						select {
+						case <-askedAgain:
+						case <-ctx.Done():
+						}
+						return nil
+					})
+			}
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(historyservice.HistoryService_RecordWorkflowTaskStarted_FullMethodName)).
+				CallWith(func(ctx context.Context, result grpcfaults.Result) error {
+					if tc.slowSave || result.Err != nil || !responseHeld.CompareAndSwap(false, true) {
+						return nil
+					}
+					if tc.responseLost {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					select {
+					case <-callerAnswered:
+					case <-s.Context().Done():
+					}
+					return nil
+				})
+
+			type pollResult struct {
+				attempt int32
+				err     error
+			}
+			pollResults := make(chan pollResult, 1)
+			go func() {
+				var result pollResult
+				_, result.err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+					func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+						result.attempt = task.GetAttempt()
+						return taskpoller.CompleteWorkflowHandler(task)
+					}, taskpoller.WithTimeout(60*time.Second))
+				pollResults <- result
+			}()
+			s.Await(func(s *WorkflowTaskTestSuite) {
+				resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+					Namespace:     env.Namespace().String(),
+					TaskQueue:     tv.TaskQueue(),
+					TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				})
+				s.NoError(err)
+				s.NotEmpty(resp.GetPollers())
+			})
+
+			startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+				RequestId:           uuid.NewString(),
+				Namespace:           env.Namespace().String(),
+				WorkflowId:          tv.WorkflowID(),
+				WorkflowType:        tv.WorkflowType(),
+				TaskQueue:           tv.TaskQueue(),
+				WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+			})
+			s.NoError(err)
+
+			callerErr := s.Rcv(callerErrCh)
+			s.True(common.IsContextDeadlineExceededErr(callerErr), "expected a sync match deadline error, got %v", callerErr)
+
+			result := s.Rcv(pollResults)
+			s.NoError(result.err)
+			s.Equal(int32(1), result.attempt, "the worker did not get the first attempt")
+			s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionCompleted`, env.RequireHistory(s, &commonpb.WorkflowExecution{
+				WorkflowId: tv.WorkflowID(),
+				RunId:      startResp.GetRunId(),
+			}))
+		})
+	}
+}
+
+// History saves the start of a workflow task from the backlog, but Matching never gets the response.
+func (s *WorkflowTaskTestSuite) TestBacklogDeliversStartedWorkflowTask() {
+	for _, tc := range []struct {
+		name                string
+		responseLost        bool
+		workflowTaskTimeout time.Duration
+	}{
+		{name: "ResponseInTime", workflowTaskTimeout: 20 * time.Second},
+		// Longer than Matching waits for the start of a backlog task (10s).
+		{name: "LostResponse", responseLost: true, workflowTaskTimeout: 20 * time.Second},
+		{name: "LostResponseDefaultTimeout", responseLost: true, workflowTaskTimeout: 10 * time.Second},
+	} {
+		s.Run(tc.name, func(s *WorkflowTaskTestSuite) {
+			env := testcore.NewEnv(s.T(),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+			)
+			tv := env.Tv()
+
+			var startRequests, saves atomic.Int32
+			var workerPolls, responseHeld atomic.Bool
+			env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "UpdateWorkflowExecution").After()).
+				CallWith(func(context.Context, failpoint.Result[any]) error {
+					if workerPolls.Load() {
+						saves.Add(1)
+					}
+					return nil
+				})
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(historyservice.HistoryService_RecordWorkflowTaskStarted_FullMethodName)).
+				CallWith(func(ctx context.Context, result grpcfaults.Result) error {
+					startRequests.Add(1)
+					if !tc.responseLost || result.Err != nil || !responseHeld.CompareAndSwap(false, true) {
+						return nil
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+
+			startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+				RequestId:           uuid.NewString(),
+				Namespace:           env.Namespace().String(),
+				WorkflowId:          tv.WorkflowID(),
+				WorkflowType:        tv.WorkflowType(),
+				TaskQueue:           tv.TaskQueue(),
+				WorkflowTaskTimeout: durationpb.New(tc.workflowTaskTimeout),
+			})
+			s.NoError(err)
+
+			// No worker polls yet, so the workflow task must go to the backlog.
+			s.Await(func(s *WorkflowTaskTestSuite) {
+				resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+					Namespace:     env.Namespace().String(),
+					TaskQueue:     tv.TaskQueue(),
+					TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+					ReportStats:   true,
+				})
+				s.NoError(err)
+				s.Equal(int64(1), resp.GetStats().GetApproximateBacklogCount())
+			})
+			s.Zero(startRequests.Load(), "the workflow task was started before a worker polled")
+
+			var attempt, savesUsed int32
+			workerPolls.Store(true)
+			_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					attempt, savesUsed = task.GetAttempt(), saves.Load()
+					return taskpoller.CompleteWorkflowHandler(task)
+				}, taskpoller.WithTimeout(40*time.Second))
+			s.NoError(err)
+			s.Equal(tc.responseLost, responseHeld.Load(), "the first response was not lost as intended")
+			s.Equal(int32(1), attempt, "the worker did not get the first attempt")
+			s.Equal(int32(1), savesUsed, "the start was saved more than once")
+			s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionCompleted`, env.RequireHistory(s, &commonpb.WorkflowExecution{
+				WorkflowId: tv.WorkflowID(),
+				RunId:      startResp.GetRunId(),
+			}))
+		})
+	}
+}
+
+// A worker gets the task, but History does not get the response of Matching and tries to push the task again.
+func (s *WorkflowTaskTestSuite) TestLostPushResponseDeliversWorkflowTaskOnce() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+	)
+	tv := env.Tv()
+	var pushes atomic.Int32
+	env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName)).
+		CallWith(func(_ context.Context, result grpcfaults.Result) error {
+			if pushes.Add(1) > 1 || result.Err != nil {
+				return nil
+			}
+			return serviceerror.NewUnavailable("lost push response")
+		})
+
+	type pollResult struct {
+		gotTask bool
+		err     error
+	}
+	pollResults := make(chan pollResult, 2)
+	for i := range 2 {
+		go func() {
+			ctx, cancel := context.WithTimeout(s.Context(), 8*time.Second)
+			defer cancel()
+			resp, err := env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: env.Namespace().String(),
+				TaskQueue: tv.TaskQueue(),
+				Identity:  fmt.Sprintf("worker-%d", i),
+			})
+			pollResults <- pollResult{gotTask: len(resp.GetTaskToken()) > 0, err: err}
+		}()
+	}
+	s.Await(func(s *WorkflowTaskTestSuite) {
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
+			TaskQueue:     tv.TaskQueue(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		})
+		s.NoError(err)
+		s.Len(resp.GetPollers(), 2)
+	})
+
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          tv.WorkflowID(),
+		WorkflowType:        tv.WorkflowType(),
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowTaskTimeout: durationpb.New(30 * time.Second),
+	})
+	s.NoError(err)
+
+	workersWithTask := 0
+	for range 2 {
+		result := s.Rcv(pollResults)
+		s.NoError(result.err)
+		if result.gotTask {
+			workersWithTask++
+		}
+	}
+	s.Equal(1, workersWithTask, "workers that got the same workflow task")
 }
 
 func (s *WorkflowTaskTestSuite) TestWorkflowTaskHeartbeatingWithEmptyResult() {

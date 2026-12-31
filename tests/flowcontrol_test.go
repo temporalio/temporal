@@ -19,8 +19,11 @@ import (
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
@@ -110,6 +113,77 @@ func (s *flowControlTestSuite) TestActivityTaskConcurrencyLimit() {
 	defer stopWorkers(workers)
 
 	s.waitAndVerifyConcurrency(tracker)
+}
+
+// History saves the start of every activity, but Matching does not get the first response and has to ask again. The
+// activities must keep their slots meanwhile, or they would exceed the limit or be dropped.
+func (s *flowControlTestSuite) TestLostStartResponsesKeepSlots() {
+	const activityCount = int(flowControlConcurrencyLimit * 2)
+
+	env := s.newFlowControlEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingRecordTaskStartedRetryDelay, time.Second),
+	)
+	tv := testvars.New(s.T())
+	taskQueue := tv.TaskQueue().GetName()
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+
+	// Matching learns from a first activity that there are free slots. Before that it sync matches one activity only.
+	var warm atomic.Bool
+	var responsesLost, callerTimeouts atomic.Int32
+	var lostRequests sync.Map
+	env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(historyservice.HistoryService_RecordActivityTaskStarted_FullMethodName)).
+		CallWith(func(ctx context.Context, result grpcfaults.Result) error {
+			if !warm.Load() || result.Err != nil {
+				return nil
+			}
+			requestID := result.Request.(*historyservice.RecordActivityTaskStartedRequest).GetRequestId()
+			if _, repeated := lostRequests.LoadOrStore(requestID, true); repeated {
+				return nil
+			}
+			responsesLost.Add(1)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(matchingservice.MatchingService_AddActivityTask_FullMethodName)).
+		CallWith(func(_ context.Context, result grpcfaults.Result) error {
+			if common.IsContextDeadlineExceededErr(result.Err) {
+				callerTimeouts.Add(1)
+			}
+			return nil
+		})
+
+	warmUpTracker := newConcurrencyTracker(1)
+	tracker := newConcurrencyTracker(activityCount)
+	activityFn := func(context.Context) error {
+		if !warm.Load() {
+			warmUpTracker.execute()
+			return nil
+		}
+		tracker.execute()
+		return nil
+	}
+	workers := s.startActivityWorkers(env, taskQueue, tv.ActivityType().GetName(), activityFn)
+	defer stopWorkers(workers)
+	s.Await(func(s *flowControlTestSuite) {
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
+			TaskQueue:     tv.TaskQueue(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		})
+		s.NoError(err)
+		s.Len(resp.GetPollers(), 1) // all workers of a process have the same identity
+	})
+
+	s.scheduleWorkflowActivities(env, tv.WithWorkflowIDNumber(1), 1, time.Minute, nil)
+	s.True(warmUpTracker.wait(30 * time.Second))
+	warm.Store(true)
+
+	s.scheduleWorkflowActivities(env, tv.WithWorkflowIDNumber(2), activityCount, time.Minute, nil)
+	s.waitAndVerifyConcurrency(tracker)
+	s.Equal(int32(activityCount), responsesLost.Load())
+	s.Positive(callerTimeouts.Load(), "no activity was sync matched")
 }
 
 func (s *flowControlTestSuite) TestActivityTimeoutReleasesSlots() {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"strings"
 	"sync"
@@ -27,13 +28,23 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/convert"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence/faultinjection"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/taskpoller"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -373,6 +384,366 @@ func (s *ActivityClientTestSuite) Test_ActivityTimeouts() {
 	s.True(ok)
 	s.Equal(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutErr.TimeoutType())
 	s.Equal("Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying (type: ScheduleToClose)", timeoutErr.Error())
+}
+
+// History saves the start of a sync matched activity, but Matching does not get the response in time.
+func (s *ActivityTestSuite) TestSyncMatchDeliversStartedActivity() {
+	for _, tc := range []struct {
+		name            string
+		responseLate    bool
+		responseLost    bool
+		slowSave        bool  // the save itself is held until Matching asks again, instead of only the response
+		saveCanceled    bool  // the slow save is committed, but returns an error when its context ends
+		maximumAttempts int32 // 0 means no limit
+		forwarded       bool  // the task is added to another partition than the one the worker polls
+	}{
+		{name: "ResponseInTime"},
+		{name: "ResponseInTimeForwarded", forwarded: true},
+		{name: "LateResponse", responseLate: true},
+		{name: "LostResponse", responseLost: true},
+		{name: "LostResponseWithSingleAttempt", responseLost: true, maximumAttempts: 1},
+		{name: "LostResponseForwarded", responseLost: true, forwarded: true},
+		{name: "SlowSave", slowSave: true},
+		{name: "SlowSaveCanceled", slowSave: true, saveCanceled: true},
+	} {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			partitions := 1
+			if tc.forwarded {
+				partitions = 2
+			}
+			opts := []testcore.TestOption{
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, partitions),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, partitions),
+			}
+			if tc.slowSave {
+				// Holding a save blocks its shard, so the test needs a cluster of its own.
+				opts = append(opts, testcore.WithHistoryShardCount(1))
+			}
+			env := testcore.NewEnv(s.T(), opts...)
+			if tc.forwarded {
+				env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 1))
+				env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 0))
+			}
+			tv := env.Tv()
+
+			// The caller of the sync match gets its answer while the response of History is held back.
+			callerAnswered := make(chan struct{})
+			callerErrCh := make(chan error, 1)
+			var callerOnce sync.Once
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(matchingservice.MatchingService_AddActivityTask_FullMethodName)).
+				CallWith(func(_ context.Context, result grpcfaults.Result) error {
+					callerOnce.Do(func() {
+						callerErrCh <- result.Err
+						close(callerAnswered)
+					})
+					return nil
+				})
+			var responseHeld atomic.Bool
+			if tc.slowSave {
+				var startRequests atomic.Int32
+				askedAgain := make(chan struct{})
+				env.InjectFailpoint(grpcfaults.UnaryCall.Before(), testcore.OnEndpoint(historyservice.HistoryService_RecordActivityTaskStarted_FullMethodName)).
+					CallWith(func(_ context.Context, _ any) error {
+						if startRequests.Add(1) == 2 {
+							close(askedAgain)
+						}
+						return nil
+					})
+				env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "UpdateWorkflowExecution").After()).
+					CallWith(func(ctx context.Context, result failpoint.Result[any]) error {
+						if result.Err != nil || startRequests.Load() == 0 || !responseHeld.CompareAndSwap(false, true) {
+							return nil
+						}
+						if tc.saveCanceled {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						select {
+						case <-askedAgain:
+						case <-ctx.Done():
+						}
+						return nil
+					})
+			}
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(historyservice.HistoryService_RecordActivityTaskStarted_FullMethodName)).
+				CallWith(func(ctx context.Context, result grpcfaults.Result) error {
+					if !tc.responseLate && !tc.responseLost || result.Err != nil || !responseHeld.CompareAndSwap(false, true) {
+						return nil
+					}
+					if tc.responseLost {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					select {
+					case <-callerAnswered:
+					case <-s.Context().Done():
+					}
+					return nil
+				})
+
+			type pollResult struct {
+				attempt int32
+				err     error
+			}
+			pollResults := make(chan pollResult, 1)
+			go func() {
+				var result pollResult
+				_, result.err = env.TaskPoller().PollAndHandleActivityTask(tv,
+					func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+						result.attempt = task.GetAttempt()
+						return &workflowservice.RespondActivityTaskCompletedRequest{}, nil
+					}, taskpoller.WithTimeout(20*time.Second))
+				pollResults <- result
+			}()
+			s.Await(func(s *ActivityTestSuite) {
+				resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+					Namespace:     env.Namespace().String(),
+					TaskQueue:     tv.TaskQueue(),
+					TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+				})
+				s.NoError(err)
+				s.NotEmpty(resp.GetPollers())
+			})
+
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+				RequestId:    uuid.NewString(),
+				Namespace:    env.Namespace().String(),
+				WorkflowId:   tv.WorkflowID(),
+				WorkflowType: tv.WorkflowType(),
+				TaskQueue:    tv.TaskQueue(),
+			})
+			s.NoError(err)
+			_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+							ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+								ActivityId:             tv.ActivityID(),
+								ActivityType:           tv.ActivityType(),
+								TaskQueue:              tv.TaskQueue(),
+								ScheduleToCloseTimeout: durationpb.New(time.Minute),
+								StartToCloseTimeout:    durationpb.New(5 * time.Second),
+								RetryPolicy: &commonpb.RetryPolicy{
+									InitialInterval: durationpb.New(100 * time.Millisecond),
+									MaximumAttempts: tc.maximumAttempts,
+								},
+							},
+						},
+					}}}, nil
+				})
+			s.NoError(err)
+
+			callerErr := s.Rcv(callerErrCh)
+			if tc.responseLate || tc.responseLost || tc.slowSave {
+				s.True(common.IsContextDeadlineExceededErr(callerErr), "expected a sync match deadline error, got %v", callerErr)
+			} else {
+				s.NoError(callerErr)
+			}
+
+			result := s.Rcv(pollResults)
+			s.NoError(result.err)
+			s.Equal(int32(1), result.attempt, "the worker did not get the first attempt")
+		})
+	}
+}
+
+// History saves the start of an activity from the backlog, but Matching never gets the response.
+func (s *ActivityTestSuite) TestBacklogDeliversStartedActivity() {
+	for _, tc := range []struct {
+		name                string
+		responseLost        bool
+		maximumAttempts     int32 // 0 means no limit
+		slowSave            bool  // the save of the start is held until Matching asks again
+		startToCloseTimeout time.Duration
+	}{
+		// Matching asks again after 1s in this test, so the first attempt is still running in all cases. 5s is shorter
+		// than Matching waits for one response (10s).
+		{name: "ResponseInTime", startToCloseTimeout: 15 * time.Second},
+		{name: "LostResponse", responseLost: true, startToCloseTimeout: 15 * time.Second},
+		{name: "LostResponseWithSingleAttempt", responseLost: true, maximumAttempts: 1, startToCloseTimeout: 15 * time.Second},
+		{name: "LostResponseShortTimeout", responseLost: true, startToCloseTimeout: 5 * time.Second},
+		{name: "LostResponseShortTimeoutWithSingleAttempt", responseLost: true, maximumAttempts: 1, startToCloseTimeout: 5 * time.Second},
+		{name: "SlowSave", slowSave: true, startToCloseTimeout: 15 * time.Second},
+	} {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			opts := []testcore.TestOption{
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingRecordTaskStartedRetryDelay, time.Second),
+			}
+			if tc.slowSave {
+				// Holding a save blocks its shard, so the test needs a cluster of its own.
+				opts = append(opts, testcore.WithHistoryShardCount(1))
+			}
+			env := testcore.NewEnv(s.T(), opts...)
+			tv := env.Tv()
+
+			var startRequests, saves atomic.Int32
+			var workerPolls, responseHeld atomic.Bool
+			askedAgain := make(chan struct{})
+			env.InjectFailpoint(grpcfaults.UnaryCall.Before(), testcore.OnEndpoint(historyservice.HistoryService_RecordActivityTaskStarted_FullMethodName)).
+				CallWith(func(_ context.Context, _ any) error {
+					if startRequests.Add(1) == 2 {
+						close(askedAgain)
+					}
+					return nil
+				})
+			env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "UpdateWorkflowExecution").After()).
+				CallWith(func(ctx context.Context, _ failpoint.Result[any]) error {
+					if !workerPolls.Load() || saves.Add(1) > 1 || !tc.slowSave {
+						return nil
+					}
+					select {
+					case <-askedAgain:
+					case <-ctx.Done():
+					}
+					return nil
+				})
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(historyservice.HistoryService_RecordActivityTaskStarted_FullMethodName)).
+				CallWith(func(ctx context.Context, result grpcfaults.Result) error {
+					if !tc.responseLost || result.Err != nil || !responseHeld.CompareAndSwap(false, true) {
+						return nil
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+				RequestId:    uuid.NewString(),
+				Namespace:    env.Namespace().String(),
+				WorkflowId:   tv.WorkflowID(),
+				WorkflowType: tv.WorkflowType(),
+				TaskQueue:    tv.TaskQueue(),
+			})
+			s.NoError(err)
+			_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+							ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+								ActivityId:             tv.ActivityID(),
+								ActivityType:           tv.ActivityType(),
+								TaskQueue:              tv.TaskQueue(),
+								ScheduleToCloseTimeout: durationpb.New(time.Minute),
+								StartToCloseTimeout:    durationpb.New(tc.startToCloseTimeout),
+								RetryPolicy: &commonpb.RetryPolicy{
+									InitialInterval: durationpb.New(100 * time.Millisecond),
+									MaximumAttempts: tc.maximumAttempts,
+								},
+							},
+						},
+					}}}, nil
+				})
+			s.NoError(err)
+
+			// No worker polls for activities yet, so the activity must go to the backlog.
+			s.Await(func(s *ActivityTestSuite) {
+				resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+					Namespace:     env.Namespace().String(),
+					TaskQueue:     tv.TaskQueue(),
+					TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+					ReportStats:   true,
+				})
+				s.NoError(err)
+				s.Equal(int64(1), resp.GetStats().GetApproximateBacklogCount())
+			})
+			s.Zero(startRequests.Load(), "the activity was started before a worker polled")
+
+			var attempt, savesUsed int32
+			workerPolls.Store(true)
+			_, err = env.TaskPoller().PollAndHandleActivityTask(tv,
+				func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+					attempt, savesUsed = task.GetAttempt(), saves.Load()
+					return &workflowservice.RespondActivityTaskCompletedRequest{}, nil
+				}, taskpoller.WithTimeout(30*time.Second))
+			s.NoError(err)
+			s.Equal(tc.responseLost, responseHeld.Load(), "the first response was not lost as intended")
+			s.Equal(int32(1), attempt, "the worker did not get the first attempt")
+			s.Equal(int32(1), savesUsed, "the start was saved more than once")
+		})
+	}
+}
+
+// A worker gets the activity, but History does not get the response of Matching and pushes the activity again.
+func (s *ActivityTestSuite) TestLostPushResponseDeliversActivityOnce() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+	)
+	tv := env.Tv()
+	var pushes atomic.Int32
+	env.InjectFailpoint(grpcfaults.UnaryCall.After(), testcore.OnEndpoint(matchingservice.MatchingService_AddActivityTask_FullMethodName)).
+		CallWith(func(_ context.Context, result grpcfaults.Result) error {
+			if pushes.Add(1) > 1 || result.Err != nil {
+				return nil
+			}
+			return serviceerror.NewUnavailable("lost push response")
+		})
+
+	type pollResult struct {
+		gotTask bool
+		err     error
+	}
+	pollResults := make(chan pollResult, 2)
+	for i := range 2 {
+		go func() {
+			ctx, cancel := context.WithTimeout(s.Context(), 8*time.Second)
+			defer cancel()
+			resp, err := env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: env.Namespace().String(),
+				TaskQueue: tv.TaskQueue(),
+				Identity:  fmt.Sprintf("worker-%d", i),
+			})
+			pollResults <- pollResult{gotTask: len(resp.GetTaskToken()) > 0, err: err}
+		}()
+	}
+	s.Await(func(s *ActivityTestSuite) {
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
+			TaskQueue:     tv.TaskQueue(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		})
+		s.NoError(err)
+		s.Len(resp.GetPollers(), 2)
+	})
+
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:    uuid.NewString(),
+		Namespace:    env.Namespace().String(),
+		WorkflowId:   tv.WorkflowID(),
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+	})
+	s.NoError(err)
+	_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+		func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId:             tv.ActivityID(),
+						ActivityType:           tv.ActivityType(),
+						TaskQueue:              tv.TaskQueue(),
+						ScheduleToCloseTimeout: durationpb.New(time.Minute),
+						StartToCloseTimeout:    durationpb.New(time.Minute),
+					},
+				},
+			}}}, nil
+		})
+	s.NoError(err)
+
+	workersWithTask := 0
+	for range 2 {
+		result := s.Rcv(pollResults)
+		s.NoError(result.err)
+		if result.gotTask {
+			workersWithTask++
+		}
+	}
+	s.Greater(pushes.Load(), int32(1), "History did not push the activity again")
+	s.Equal(1, workersWithTask, "workers that got the same activity")
 }
 
 func (s *ActivityTestSuite) TestActivityHeartBeatWorkflow_Success() {
