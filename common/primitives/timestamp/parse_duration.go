@@ -11,7 +11,7 @@ import (
 
 var (
 	reUnitless = regexp.MustCompile(`^(\d+(\.\d*)?|(\.\d+))$`)
-	reDays     = regexp.MustCompile(`(\d+(\.\d*)?|(\.\d+))d`)
+	reDays     = regexp.MustCompile(`[\d.]+d`)
 
 	errInvalidDuration        = errors.New("invalid duration")
 	errInvalidDurationHours   = errors.New("invalid duration: hours must be a positive number")

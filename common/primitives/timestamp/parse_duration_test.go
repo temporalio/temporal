@@ -40,6 +40,9 @@ func (s *ParseDurationSuite) TestParseDuration() {
 		{"", -1},          // error
 		{"10000000h", -1}, // error out of bounds
 		{"1000000d", -1},  // error out of bounds
+		{"1.2.3d", -1},    // error malformed number
+		{"1..5d", -1},     // error malformed number
+		{"2h1.2.3d", -1},  // error malformed number
 	} {
 		got, err := ParseDuration(c.input)
 		if c.expected == -1 {
