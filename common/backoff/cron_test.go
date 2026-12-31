@@ -32,6 +32,10 @@ var crontests = []struct {
 	{"0 3 * * 0-6", "2018-12-17T08:00:00-08:00", "", time.Hour * 11, ""},
 	{"@every 30s", "2020-07-17T09:00:02-01:00", "2020-07-17T09:00:02-01:00", time.Second * 30, ""},
 	{"@every 30s", "2020-07-17T09:00:02-01:00", "2020-09-17T03:00:53-01:00", time.Second * 9, ""},
+	// @every rounds the first tick down to a whole second and accepts a tick exactly at now.
+	{"@every 30s", "2020-07-17T09:00:00.750Z", "2020-07-17T09:04:59.999Z", time.Second, ""},
+	{"@every 30s", "2020-07-17T09:00:00.750Z", "2020-07-17T09:05:00Z", 0, ""},
+	{"@every 30s", "2020-07-17T09:00:00.750Z", "2020-07-17T09:05:00.001Z", 30 * time.Second, ""},
 	{"@every 30m", "2020-07-17T09:00:00-01:00", "2020-07-17T08:45:00-01:00", time.Minute * 15, ""},
 	// At 16:05 East Coast (Day light saving on)
 	{"CRON_TZ=America/New_York 5 16 * * *", "2021-03-14T00:00:00-04:00", "2021-03-14T15:05:00-04:00", time.Hour * 1, ""},
@@ -58,6 +62,18 @@ func TestCron(t *testing.T) {
 
 				backoff := GetBackoffForNextSchedule(tt.cron, start, end)
 				assert.Equal(t, tt.result, backoff, "The cron spec is %s and the expected result is %s", tt.cron, tt.result)
+			}
+		})
+	}
+}
+
+func BenchmarkGetBackoffForNextSchedule(b *testing.B) {
+	start := time.Unix(0, 0)
+	for _, elapsed := range []time.Duration{0, time.Hour, 24 * time.Hour} {
+		b.Run(elapsed.String(), func(b *testing.B) {
+			now := start.Add(elapsed)
+			for b.Loop() {
+				GetBackoffForNextSchedule("@every 1s", start, now)
 			}
 		})
 	}
