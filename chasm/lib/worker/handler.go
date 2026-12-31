@@ -19,13 +19,11 @@ func newHandler() *handler {
 //
 //   - Heartbeats update the existing open run.
 //   - When the lease expires, we close the current run.
-//   - When we receive a heartbeat later, it reuses the grouping key to create a new run. The new run starts with no
-//     accepted version, so it may apply a delayed request from before the expiry again. Such a request only refers to
-//     attempts the expired run already rescheduled.
+//   - When we receive a heartbeat later, it reuses the grouping key to create a new run with no accepted version.
 func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error) {
-	// TODO: Avoid creating or renewing runs for groups with no tracked activities.
-	// Let the lease timer expire. If a later heartbeat reports activity bindings,
-	// create a new run.
+	// TODO: Once activity binding tracking is added, avoid creating or renewing
+	// runs for groups with no tracked activities. Let the lease timer expire.
+	// If a later heartbeat reports activity bindings, create a new run.
 	result, err := chasm.UpdateWithStartExecution(
 		ctx,
 		chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetWorkerGroupingKey()},

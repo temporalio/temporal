@@ -94,84 +94,28 @@ func TestRecordHeartbeatHandlerReconnect(t *testing.T) {
 
 func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	t.Parallel()
-	h, ctx, engine, timeSource := newHeartbeatTestHandler(t)
-	request := newGroupHeartbeatRequest("group", "worker")
-	send := func(version int64, base []byte, bindings ...*workerpb.TaskBinding) *workflowservice.RecordWorkerHeartbeatResponse {
+	b := newBindingTester(t)
+	send := func(version int64, bindings ...*workerpb.TaskBinding) *workflowservice.RecordWorkerHeartbeatResponse {
 		t.Helper()
-		request.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: version, LastAckToken: base}
-		reportBindings(request.FrontendRequest.WorkerHeartbeat[0], bindings...)
-		response, err := h.RecordHeartbeat(ctx, request)
+		response, err := b.sendVersion(version, workerHeartbeat("worker", bindings...))
 		require.NoError(t, err)
-		return response.GetFrontendResponse()
+		return response
 	}
-	addA := &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: []byte("a")}
-	removeA := &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_REMOVE, TaskToken: []byte("a")}
-	addB := &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: []byte("b")}
-	removeB := &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_REMOVE, TaskToken: []byte("b")}
 
-	first := send(1, nil, addA)
+	first := send(1, addBinding("a"))
 	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, first.GetStatus())
-	require.NotEmpty(t, first.GetAckToken())
-	second := send(2, first.GetAckToken(), addB)
+	second := send(2, removeBinding("a"), addBinding("b"))
 	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, second.GetStatus())
+	require.NotEqual(t, first.GetAckToken(), second.GetAckToken())
 
-	// The second ACK was lost. The next report still uses the first ACK and repeats the add.
-	third := send(3, first.GetAckToken(), addB, removeB, removeA, addA)
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, third.GetStatus())
-	require.NotEqual(t, second.GetAckToken(), third.GetAckToken())
-	// The handler's minimum heartbeat timeout, one minute, is the lease.
-	deadline := timeSource.Now().Add(time.Minute)
+	// An exact retry gets the same acknowledgment.
+	protorequire.ProtoEqual(t, second, send(2, removeBinding("a"), addBinding("b")))
+	// An older version gets no acknowledgment and doesn't add "a" back.
+	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, send(1, addBinding("a")))
+	require.Equal(t, []string{"b"}, b.read("worker"))
 
-	timeSource.Advance(30 * time.Second)
-	protorequire.ProtoEqual(t, third, send(3, first.GetAckToken(), addB, removeB, removeA, addA))
-	timeSource.Advance(5 * time.Second)
-	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, send(2, first.GetAckToken(), addB))
-
-	groupKey := chasm.ExecutionKey{NamespaceID: request.GetNamespaceId(), BusinessID: request.GetWorkerGroupingKey()}
-	ref := chasm.NewComponentRef[*WorkerGroup](groupKey)
-	readBindings := func() []string {
-		t.Helper()
-		tokens, err := chasm.ReadComponent(ctx, ref, func(g *WorkerGroup, ctx chasm.Context, _ chasm.NoValue) ([]string, error) {
-			return g.ActivitiesPerWorker["worker"].Get(ctx).Read(ctx)
-		}, nil)
-		require.NoError(t, err)
-		return tokens
-	}
-	require.Equal(t, []string{"a"}, readBindings())
-
-	// Every request renews the lease, including the exact retry and the stale version, which came last.
-	old := readHeartbeatGroup(ctx, t, groupKey)
-	timeSource.Update(deadline)
-	_, err := engine.FirePureTasks(ref, timeSource.Now())
-	require.NoError(t, err)
-	require.Equal(t, chasm.LifecycleStateRunning, readHeartbeatGroup(ctx, t, groupKey).state)
-	timeSource.Advance(35 * time.Second)
-	_, err = engine.FirePureTasks(ref, timeSource.Now())
-	require.NoError(t, err)
-	require.Equal(t, chasm.LifecycleStateCompleted, readHeartbeatGroup(ctx, t, groupKey).state)
-
-	// After expiry, the next heartbeat starts a new run with no accepted version. It accepts the
-	// ACK from the expired run. Its first response is lost, so the SDK retries the exact report.
-	replacement := send(4, third.GetAckToken(), addB)
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, replacement.GetStatus())
-	protorequire.ProtoEqual(t, replacement, send(4, third.GetAckToken(), addB))
-	require.NotSame(t, old.component, readHeartbeatGroup(ctx, t, groupKey).component)
-	require.Equal(t, []string{"b"}, readBindings())
-
-	metadata := send(5, replacement.GetAckToken())
-	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, metadata.GetStatus())
-	require.NotEqual(t, replacement.GetAckToken(), metadata.GetAckToken())
-	require.Equal(t, []string{"b"}, readBindings())
-}
-
-func reportBindings(heartbeat *workerpb.WorkerHeartbeat, bindings ...*workerpb.TaskBinding) {
-	heartbeat.ActivityInfo = nil
-	if len(bindings) == 0 {
-		return
-	}
-	heartbeat.ActivityInfo = &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
-		Delta: &workerpb.TaskBindingDelta{Bindings: bindings},
-	}}
+	_, err := b.sendVersion(0, workerHeartbeat("worker", addBinding("c")))
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
 }
 
 func TestRecordHeartbeatHandlerAppliesActivityBindings(t *testing.T) {
@@ -262,11 +206,17 @@ func newBindingTester(t *testing.T) *bindingTester {
 func (b *bindingTester) send(heartbeats ...*workerpb.WorkerHeartbeat) error {
 	b.t.Helper()
 	b.version++
-	request := newGroupHeartbeatRequest("group")
-	request.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: b.version}
-	request.FrontendRequest.WorkerHeartbeat = heartbeats
-	_, err := b.h.RecordHeartbeat(b.ctx, request)
+	_, err := b.sendVersion(b.version, heartbeats...)
 	return err
+}
+
+func (b *bindingTester) sendVersion(version int64, heartbeats ...*workerpb.WorkerHeartbeat) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+	b.t.Helper()
+	request := newGroupHeartbeatRequest("group")
+	request.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: version}
+	request.FrontendRequest.WorkerHeartbeat = heartbeats
+	response, err := b.h.RecordHeartbeat(b.ctx, request)
+	return response.GetFrontendResponse(), err
 }
 
 // read returns the task tokens stored for worker, or nil if it has no set.

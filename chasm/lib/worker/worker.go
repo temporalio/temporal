@@ -4,6 +4,7 @@ package worker
 
 import (
 	"encoding/binary"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -70,81 +71,79 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 	g.Status = status
 }
 
-// recordHeartbeat updates bindings, acknowledgment state, and the shared lease in one transaction.
+// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports. Every heartbeat renews
+// the lease, but each version is applied once: an exact retry gets the same acknowledgment, and an older version gets
+// none.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 	heartbeat := req.GetFrontendRequest()
-	version := heartbeat.GetVersion()
-	// Disabling lease tracking with a negative timeout isn't supported yet.
-	if heartbeat.GetHeartbeatTimeout().AsDuration() < 0 {
-		return nil, serviceerror.NewInvalidArgument("negative worker heartbeat timeouts are not supported")
+	if err := validateHeartbeat(heartbeat); err != nil {
+		return nil, err
 	}
-	if version != nil && version.GetCurrentVersion() <= 0 {
-		return nil, serviceerror.NewInvalidArgument("heartbeat version must be positive")
-	}
-
-	// TODO: Use the heartbeat timeout the SDK requests once overrides are supported.
-	leaseDuration := configFromContext(ctx).MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration}); err != nil {
+	version := heartbeat.GetVersion().GetCurrentVersion()
+	mutations, err := activityBindingMutations(heartbeat.GetWorkerHeartbeat(), version)
+	if err != nil {
 		return nil, err
 	}
 
-	// A retry or an older request renews the lease but doesn't apply its changes again.
-	if replay, ok := heartbeatReplay(g.GetAcceptedHeartbeatVersion(), version.GetCurrentVersion()); ok {
-		return replay, nil
+	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
+		leaseDuration: leaseDuration(ctx, heartbeat),
+	}); err != nil {
+		return nil, err
 	}
 
-	// Check every worker's bindings before applying any, so that a bad binding rejects the whole request.
-	workers := heartbeat.GetWorkerHeartbeat()
-	mutations := make([]set.Mutation[string], len(workers))
-	for i, worker := range workers {
-		mutation, err := activityBindingMutation(worker)
+	if version == 0 || version < g.AcceptedHeartbeatVersion {
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+	}
+	if version > g.AcceptedHeartbeatVersion {
+		for i, worker := range heartbeat.GetWorkerHeartbeat() {
+			if err := g.applyActivityBindings(ctx, worker.GetWorkerInstanceKey(), mutations[i]); err != nil {
+				return nil, err
+			}
+		}
+		g.AcceptedHeartbeatVersion = version
+	}
+	// The token is opaque to the SDK, so it's just the version.
+	return &workflowservice.RecordWorkerHeartbeatResponse{
+		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
+		AckToken: binary.BigEndian.AppendUint64(nil, uint64(version)),
+	}, nil
+}
+
+func validateHeartbeat(heartbeat *workflowservice.RecordWorkerHeartbeatRequest) error {
+	if heartbeat.GetHeartbeatTimeout().AsDuration() < 0 {
+		return serviceerror.NewInvalidArgument("negative worker heartbeat timeouts are not supported")
+	}
+	if heartbeat.GetVersion().GetCurrentVersion() < 0 {
+		return serviceerror.NewInvalidArgument("heartbeat version can't be negative")
+	}
+	return nil
+}
+
+// leaseDuration returns the heartbeat timeout the SDK requests, but no less than the namespace minimum. Unset or zero
+// uses the minimum.
+func leaseDuration(ctx chasm.MutableContext, heartbeat *workflowservice.RecordWorkerHeartbeatRequest) time.Duration {
+	minimum := configFromContext(ctx).MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
+	return max(heartbeat.GetHeartbeatTimeout().AsDuration(), minimum)
+}
+
+// activityBindingMutations checks every worker's bindings before any are applied, so that a bad binding rejects the
+// whole request. Bindings require a version so that a retried or older request isn't applied again.
+func activityBindingMutations(heartbeats []*workerpb.WorkerHeartbeat, version int64) ([]set.Mutation[string], error) {
+	mutations := make([]set.Mutation[string], len(heartbeats))
+	for i, heartbeat := range heartbeats {
+		mutation, err := activityBindingMutation(heartbeat)
 		if err != nil {
 			return nil, err
 		}
-
-		if version == nil && !mutation.IsEmpty() {
+		if version == 0 && !mutation.IsEmpty() {
 			return nil, serviceerror.NewInvalidArgument("activity bindings require a heartbeat version")
 		}
 		mutations[i] = mutation
 	}
-
-	for i, worker := range workers {
-		if err := g.applyActivityBindings(ctx, worker.GetWorkerInstanceKey(), mutations[i]); err != nil {
-			return nil, err
-		}
-	}
-
-	if version == nil {
-		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
-	}
-	// The report is cumulative from the SDK's last ACK, which may lag the server's version.
-	g.AcceptedHeartbeatVersion = version.GetCurrentVersion()
-	return acceptedHeartbeat(version.GetCurrentVersion()), nil
-}
-
-// heartbeatReplay returns the response to a version the group already accepted: the same acknowledgment for an
-// exact retry, and an empty response for an older request.
-func heartbeatReplay(acceptedVersion, version int64) (*workflowservice.RecordWorkerHeartbeatResponse, bool) {
-	switch {
-	case version <= 0 || version > acceptedVersion:
-		return nil, false
-	case version == acceptedVersion:
-		return acceptedHeartbeat(version), true
-	default:
-		// Stale requests succeed without an ACK because a newer request was acknowledged.
-		return &workflowservice.RecordWorkerHeartbeatResponse{}, true
-	}
-}
-
-// acceptedHeartbeat acknowledges version. The token is opaque to the SDK, so it's just the version.
-func acceptedHeartbeat(version int64) *workflowservice.RecordWorkerHeartbeatResponse {
-	return &workflowservice.RecordWorkerHeartbeatResponse{
-		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
-		AckToken: binary.BigEndian.AppendUint64(nil, uint64(version)),
-	}
+	return mutations, nil
 }
 
 // activityBindingMutation turns one worker's reported bindings into a mutation. The bindings are applied
