@@ -117,12 +117,10 @@ func (t *timerSequenceImpl) CreateNextUserTimer() (bool, error) {
 
 func (t *timerSequenceImpl) CreateNextActivityTimer() (bool, error) {
 
-	sequenceIDs := t.LoadAndSortActivityTimers()
-	if len(sequenceIDs) == 0 {
+	firstTimerTask, found := t.nextActivityTimer()
+	if !found {
 		return false, nil
 	}
-
-	firstTimerTask := sequenceIDs[0]
 
 	// activity timer after workflow timeout, skip
 	execInfo := t.mutableState.GetExecutionInfo()
@@ -178,12 +176,25 @@ func (t *timerSequenceImpl) LoadAndSortUserTimers() []TimerSequenceID {
 	return timers
 }
 
-func (t *timerSequenceImpl) LoadAndSortActivityTimers() []TimerSequenceID {
-	// there can be 4 timer per activity
-	// see TimerType
-	pendingActivities := t.mutableState.GetPendingActivityInfos()
-	activityTimers := make(TimerSequenceIDs, 0, len(pendingActivities)*4)
+// nextActivityTimer selects the same first timer as LoadAndSortActivityTimers
+// without materializing the full sequence. Include already-created timers so
+// the caller can avoid scheduling a later deadline unnecessarily.
+func (t *timerSequenceImpl) nextActivityTimer() (TimerSequenceID, bool) {
+	var first TimerSequenceID
+	found := false
+	t.forEachActivityTimer(t.mutableState.GetPendingActivityInfos(), func(timer TimerSequenceID) {
+		if !found || timer.less(&first) {
+			first = timer
+			found = true
+		}
+	})
+	return first, found
+}
 
+func (t *timerSequenceImpl) forEachActivityTimer(
+	pendingActivities map[int64]*persistencespb.ActivityInfo,
+	visit func(TimerSequenceID),
+) {
 	for _, activityInfo := range pendingActivities {
 		// skip activities that are paused
 		if activityInfo.Paused {
@@ -192,28 +203,35 @@ func (t *timerSequenceImpl) LoadAndSortActivityTimers() []TimerSequenceID {
 		if sequenceID, ok := t.getActivityScheduleToCloseTimeout(
 			activityInfo,
 		); ok {
-			activityTimers = append(activityTimers, sequenceID)
+			visit(sequenceID)
 		}
 
 		if sequenceID, ok := t.getActivityScheduleToStartTimeout(
 			activityInfo,
 		); ok {
-			activityTimers = append(activityTimers, sequenceID)
+			visit(sequenceID)
 		}
 
 		if sequenceID, ok := t.getActivityStartToCloseTimeout(
 			activityInfo,
 		); ok {
-			activityTimers = append(activityTimers, sequenceID)
+			visit(sequenceID)
 		}
 
 		if sequenceID, ok := t.getActivityHeartbeatTimeout(
 			activityInfo,
 		); ok {
-			activityTimers = append(activityTimers, sequenceID)
+			visit(sequenceID)
 		}
 	}
+}
 
+func (t *timerSequenceImpl) LoadAndSortActivityTimers() []TimerSequenceID {
+	pendingActivities := t.mutableState.GetPendingActivityInfos()
+	activityTimers := make(TimerSequenceIDs, 0, len(pendingActivities)*4)
+	t.forEachActivityTimer(pendingActivities, func(timer TimerSequenceID) {
+		activityTimers = append(activityTimers, timer)
+	})
 	sort.Sort(activityTimers)
 	return activityTimers
 }
@@ -480,8 +498,10 @@ func (s TimerSequenceIDs) Less(
 	that int,
 ) bool {
 
-	thisSequenceID := s[this]
-	thatSequenceID := s[that]
+	return s[this].less(&s[that])
+}
+
+func (thisSequenceID *TimerSequenceID) less(thatSequenceID *TimerSequenceID) bool {
 
 	// order: timeout time, event ID, timeout type
 
