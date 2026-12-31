@@ -118,6 +118,16 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
 }
 
+func TestRecordHeartbeatHandlerAcceptsAnyFirstVersion(t *testing.T) {
+	t.Parallel()
+	b := newBindingTester(t)
+	// A run that starts after a lease expiry gets the SDK's next version, not 1.
+	response, err := b.sendVersion(7, workerHeartbeat("worker", addBinding("a")))
+	require.NoError(t, err)
+	require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, response.GetStatus())
+	require.Equal(t, []string{"a"}, b.read("worker"))
+}
+
 func TestRecordHeartbeatHandlerAppliesActivityBindings(t *testing.T) {
 	t.Parallel()
 	b := newBindingTester(t)

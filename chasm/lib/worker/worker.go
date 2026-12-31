@@ -96,24 +96,43 @@ func (g *WorkerGroup) recordHeartbeat(
 	case version == 0:
 		// Unversioned heartbeats have no bindings, so they only renew the lease.
 		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+	case accepted == 0:
+		// The first versioned heartbeat of this run, from a new worker group or after a lease expiry. The run doesn't
+		// know which versions an expired run accepted, so it accepts any version.
+		if err := g.acceptVersion(ctx, heartbeat.GetWorkerHeartbeat(), mutations, version); err != nil {
+			return nil, err
+		}
 	case version < accepted:
 		// A newer version was already acknowledged.
 		return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 	case version == accepted:
 		// An exact retry gets the same acknowledgment without applying its bindings again.
 	case version > accepted:
-		for i, worker := range heartbeat.GetWorkerHeartbeat() {
-			if err := g.applyActivityBindings(ctx, worker.GetWorkerInstanceKey(), mutations[i]); err != nil {
-				return nil, err
-			}
+		if err := g.acceptVersion(ctx, heartbeat.GetWorkerHeartbeat(), mutations, version); err != nil {
+			return nil, err
 		}
-		g.AcceptedHeartbeatVersion = version
 	}
 	// The token is opaque to the SDK, so it's just the version.
 	return &workflowservice.RecordWorkerHeartbeatResponse{
 		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
 		AckToken: binary.BigEndian.AppendUint64(nil, uint64(version)),
 	}, nil
+}
+
+// acceptVersion applies each worker's bindings and records version as accepted.
+func (g *WorkerGroup) acceptVersion(
+	ctx chasm.MutableContext,
+	heartbeats []*workerpb.WorkerHeartbeat,
+	mutations []set.Mutation[string],
+	version int64,
+) error {
+	for i, heartbeat := range heartbeats {
+		if err := g.applyActivityBindings(ctx, heartbeat.GetWorkerInstanceKey(), mutations[i]); err != nil {
+			return err
+		}
+	}
+	g.AcceptedHeartbeatVersion = version
+	return nil
 }
 
 func validateHeartbeat(heartbeat *workflowservice.RecordWorkerHeartbeatRequest) error {
