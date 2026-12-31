@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/activityoptions"
 	"go.temporal.io/server/common/definition"
@@ -160,8 +161,19 @@ func processActivityOptionsRequest(
 		return nil, nil, serviceerror.NewInvalidArgument("UpdateMask is not provided")
 	}
 
-	updateFields := util.ParseFieldMask(mask)
+	// For backward compatibility, validate only handoff subfields.
+	for _, path := range mask.GetPaths() {
+		parts := util.ConvertPathToCamel(path)
+		if len(parts) < 2 || parts[0] != "handoffOptions" {
+			continue
+		}
 
+		if err := activity.ValidateUpdatePath(path); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	updateFields := util.ParseFieldMask(mask)
 	var adjustedOptions *activitypb.ActivityOptions
 	updatedActivities := make([]*persistencespb.ActivityInfo, 0, len(activityIDs))
 	for _, activityId := range activityIDs {

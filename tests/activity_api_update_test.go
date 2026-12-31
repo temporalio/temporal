@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -150,6 +151,48 @@ func (s *workflowActivityOperatorSuite) TestWorkflowActivityOptionsRejectInvalid
 			require.Equal(t, validName, a.pendingActivityInfo(t).GetActivityOptions().GetTaskQueue().GetName())
 		})
 	}
+}
+
+func (s *workflowActivityOperatorSuite) TestUpdateActivityOptionsHandoffMask() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	client := env.FrontendClient()
+	cfg := activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, nil)
+
+	// A misspelled subfield must not re-enable handoff after the options were cleared.
+	req := &workflowservice.UpdateActivityOptionsRequest{
+		Namespace:       env.Namespace().String(),
+		Execution:       &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+		Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: a.activityID},
+		ActivityOptions: &activitypb.ActivityOptions{},
+		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
+	}
+	_, err := client.UpdateActivityOptions(a.testContext(), req)
+	require.NoError(t, err)
+	before := a.pendingActivityInfo(t).GetActivityOptions()
+	require.Nil(t, before.GetHandoffOptions())
+
+	req.ActivityOptions.HandoffOptions = &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute)}
+	req.UpdateMask.Paths = []string{"handoff_options.start_to_handof_timeout"}
+	_, err = client.UpdateActivityOptions(a.testContext(), req)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+	protorequire.ProtoEqual(t, before, a.pendingActivityInfo(t).GetActivityOptions())
+
+	req.UpdateMask.Paths = []string{"handoff_options.start_to_handoff_timeout"}
+	_, err = client.UpdateActivityOptions(a.testContext(), req)
+	require.NoError(t, err)
+	before = a.pendingActivityInfo(t).GetActivityOptions()
+	require.Equal(t, time.Minute, before.GetHandoffOptions().GetStartToHandoffTimeout().AsDuration())
+
+	// Reject the entire update by type if any selected path is unsupported.
+	req.Activity = &workflowservice.UpdateActivityOptionsRequest_Type{Type: env.Tv().ActivityType().GetName()}
+	req.ActivityOptions.HeartbeatTimeout = durationpb.New(time.Second)
+	req.ActivityOptions.HandoffOptions.RetryPolicy = &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{"excluded"}}
+	req.UpdateMask.Paths = []string{"heartbeat_timeout", "handoffOptions.retryPolicy.nonRetryableErrorTypes"}
+	_, err = client.UpdateActivityOptions(a.testContext(), req)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+	protorequire.ProtoEqual(t, before, a.pendingActivityInfo(t).GetActivityOptions())
 }
 
 func (s *workflowActivityOperatorSuite) TestHandoffHeartbeatMetadataAfterTaskQueueUpdate() {
