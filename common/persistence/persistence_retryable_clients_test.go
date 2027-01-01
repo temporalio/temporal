@@ -91,3 +91,44 @@ func TestPersistence_RetryDataLossErrors(t *testing.T) {
 	})
 
 }
+
+func TestAddHistoryTasksRetryWriteOutcome(t *testing.T) {
+	t.Parallel()
+
+	unavailable := serviceerror.NewUnavailable("commit reply lost")
+	confirmed := persistence.MarkTaskWriteNotCommitted(serviceerror.NewUnavailable("statement timeout"))
+
+	for _, tc := range []struct {
+		name                string
+		firstErr, secondErr error
+		wantErr             error
+		possiblyCommitted   bool
+	}{
+		{"confirmed rollbacks", confirmed, confirmed, confirmed, false},
+		{"earlier uncertain write", unavailable, confirmed, persistence.UnwrapTaskWriteNotCommitted(confirmed), true},
+		{"later uncertain write", confirmed, unavailable, unavailable, true},
+		{"successful retry", confirmed, nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			manager := persistence.NewMockExecutionManager(ctrl)
+			request := &persistence.AddHistoryTasksRequest{}
+			gomock.InOrder(
+				manager.EXPECT().AddHistoryTasks(gomock.Any(), request).Return(tc.firstErr),
+				manager.EXPECT().AddHistoryTasks(gomock.Any(), request).Return(tc.secondErr),
+			)
+			policy := backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2)
+			retryable := persistence.NewExecutionPersistenceRetryableClient(manager, policy, client.IsPersistenceTransientError)
+			err := retryable.AddHistoryTasks(t.Context(), request)
+
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.Same(t, tc.wantErr, err)
+			require.Equal(t, tc.possiblyCommitted, persistence.OperationPossiblySucceeded(err))
+		})
+	}
+}
