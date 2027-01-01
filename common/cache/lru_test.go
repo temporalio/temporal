@@ -805,6 +805,46 @@ func TestCache_UnusedExpiry(t *testing.T) {
 	r.Nil(cache.Get(4))
 }
 
+func TestBackgroundEvictionSkipsPinnedAndFreshEntries(t *testing.T) {
+	t.Parallel()
+
+	timeSource := clock.NewEventTimeSource()
+	var evicted []any
+	cache := New(3, &Options{
+		TTL:        time.Hour,
+		Pin:        true,
+		TimeSource: timeSource,
+		OnEvict:    func(value any) { evicted = append(evicted, value) },
+	})
+	lruCache, ok := cache.(*lru)
+	require.True(t, ok)
+	settings := dynamicconfig.CacheBackgroundEvictSettings{MaxEntryPerCall: 1}
+
+	_, err := cache.PutIfNotExist("pinned", "pinned")
+	require.NoError(t, err)
+	_, err = cache.PutIfNotExist("old", "old")
+	require.NoError(t, err)
+	cache.Release("old")
+
+	timeSource.Advance(45 * time.Minute)
+	_, err = cache.PutIfNotExist("fresh", "fresh")
+	require.NoError(t, err)
+	cache.Release("fresh")
+
+	// Reading the old entry moves it ahead of both other entries without renewing its TTL.
+	require.Equal(t, "old", cache.Get("old"))
+	cache.Release("old")
+	timeSource.Advance(30 * time.Minute)
+	lruCache.bgEvict(settings)
+	require.Equal(t, []any{"old"}, evicted)
+
+	cache.Release("pinned")
+	lruCache.bgEvict(settings)
+	require.Equal(t, []any{"old", "pinned"}, evicted)
+	require.Equal(t, "fresh", cache.Get("fresh"))
+	cache.Release("fresh")
+}
+
 func TestCache_UnusedExpiryPin(t *testing.T) {
 	t.Parallel()
 	r := require.New(t)

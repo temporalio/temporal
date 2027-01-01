@@ -466,32 +466,33 @@ func (c *lru) bgEvictLoop(ctx context.Context) error {
 }
 
 func (c *lru) bgEvict(settings dynamicconfig.CacheBackgroundEvictSettings) {
-	now := c.timeSource.Now().UTC()
-
-	// Limit each iteration to scanning MaxEntryPerCall entries, to avoid holding the cache lock for too long.
-	evictToMax := func() (again bool) {
-		c.mut.Lock()
-		defer c.mut.Unlock()
-
-		element := c.byAccess.Back()
-		if settings.MaxEntryPerCall <= 0 {
-			return false
-		}
-		for n := 0; n < settings.MaxEntryPerCall; n++ {
-			if element == nil {
-				return false
-			}
-			elementPrev := element.Prev()
-			entry := element.Value.(*entryImpl) // nolint:revive
-			if !c.isEntryExpired(entry, now) {
-				return false
-			}
-			c.deleteInternal(element)
-			element = elementPrev
-		}
-		return element != nil
+	if settings.MaxEntryPerCall <= 0 || c.ttl == 0 {
+		return
 	}
+	now := c.timeSource.Now().UTC()
+	c.mut.Lock()
+	defer c.mut.Unlock()
 
-	for evictToMax() {
+	// Reads change access order without renewing the TTL. A fresh or pinned
+	// entry can therefore precede expired entries. Bound the scan to the
+	// initial length so concurrent inserts cannot keep it running.
+	element := c.byAccess.Back()
+	limit := c.byAccess.Len()
+	for i := 0; i < limit && element != nil; i++ {
+		entry := element.Value.(*entryImpl) // nolint:revive
+		if i > 0 && i%settings.MaxEntryPerCall == 0 {
+			c.mut.Unlock()
+			c.mut.Lock()
+			// If this entry was removed between batches, its links are gone.
+			// Leave the rest for the next pass.
+			if c.byKey[entry.key] != element {
+				return
+			}
+		}
+		prev := element.Prev()
+		if c.isEntryExpired(entry, now) {
+			c.deleteInternal(element)
+		}
+		element = prev
 	}
 }
