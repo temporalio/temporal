@@ -620,7 +620,6 @@ func (s *Service) Stop() {
 	s.operatorHandler.Stop()
 	s.adminHandler.Stop()
 	s.versionChecker.Stop()
-	s.visibilityManager.Close()
 
 	s.logger.Info("ShutdownHandler: Draining traffic")
 	// Gracefully stop gRPC server and HTTP API server concurrently
@@ -639,6 +638,8 @@ func (s *Service) Stop() {
 		})
 	}
 	wg.Wait()
+
+	s.visibilityManager.Close()
 
 	if s.metricsHandler != nil {
 		s.metricsHandler.Stop(s.logger)
