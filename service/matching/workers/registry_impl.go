@@ -223,7 +223,7 @@ func (b *bucket) evictByTTL(expireBefore time.Time) []*entry {
 			break
 		}
 		e := front.Value.(*entry) //nolint:revive
-		if !e.lastSeen.Before(expireBefore) {
+		if e.lastSeen.After(expireBefore) {
 			break
 		}
 		b.order.Remove(front)
@@ -244,7 +244,7 @@ func (b *bucket) evictByCapacity(threshold time.Time) bool {
 	}
 
 	e := front.Value.(*entry) //nolint:revive
-	if !e.lastSeen.Before(threshold) {
+	if e.lastSeen.After(threshold) {
 		return false
 	}
 	b.order.Remove(front)
