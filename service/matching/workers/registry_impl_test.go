@@ -1135,3 +1135,30 @@ func TestWorkerMetricsEventIntervalDisabled(t *testing.T) {
 		})
 	}
 }
+
+func TestEvictExactBoundaryTimestamp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newRegistryImpl(RegistryParams{
+			NumBuckets:       dynamicconfig.GetIntPropertyFn(1),
+			TTL:              dynamicconfig.GetDurationPropertyFn(time.Second),
+			MinEvictAge:      dynamicconfig.GetDurationPropertyFn(0),
+			MaxItems:         dynamicconfig.GetIntPropertyFn(1),
+			EvictionInterval: dynamicconfig.GetDurationPropertyFn(time.Hour),
+			MetricsHandler:   metrics.NoopMetricsHandler,
+		})
+		defer m.Stop()
+
+		// With fake clock frozen at the same instant, lastSeen == threshold must be eligible for eviction.
+		m.upsertHeartbeats("ns", "ns_name", nil /* principal */, []*workerpb.WorkerHeartbeat{
+			{WorkerInstanceKey: "w1"},
+			{WorkerInstanceKey: "w2"},
+		})
+		m.evictByCapacity()
+		require.Len(t, m.filterWorkers("ns", true /* includeSystemWorkers */, alwaysTrue), 1)
+
+		// Advancing exactly to TTL makes lastSeen == expireBefore, which must also evict.
+		<-time.After(time.Second)
+		m.evictByTTL()
+		require.Empty(t, m.filterWorkers("ns", true /* includeSystemWorkers */, alwaysTrue))
+	})
+}
