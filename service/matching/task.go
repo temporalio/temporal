@@ -395,10 +395,19 @@ func (task *internalTask) resetMatcherState() {
 }
 
 // setRemoveFunc sets the function to remove the task from the matcher.
-// It returns true if the task is still valid and the function was set,
-// false if the task was evicted already and should not be added.
-func (task *internalTask) setRemoveFunc(remove func()) bool {
-	return task.removeFromMatcher.CompareAndSwap(&removeFuncNotAddedYet, &remove)
+// It returns the installed function's identity, or nil if the task has already
+// been registered with a matcher or evicted.
+func (task *internalTask) setRemoveFunc(remove func()) *func() {
+	if task.removeFromMatcher.CompareAndSwap(&removeFuncNotAddedYet, &remove) {
+		return &remove
+	}
+	return nil
+}
+
+// clearRemoveFunc releases a failed enqueue's removal function without
+// overwriting concurrent eviction or another registration.
+func (task *internalTask) clearRemoveFunc(remove *func()) {
+	task.removeFromMatcher.CompareAndSwap(remove, &removeFuncNotAddedYet)
 }
 
 // setEvicted marks the task as evicted. If it was added to a matcher it will be removed.

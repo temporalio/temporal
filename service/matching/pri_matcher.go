@@ -643,10 +643,15 @@ func (tm *priTaskMatcher) OfferNexusTask(ctx context.Context, task *internalTask
 }
 
 func (tm *priTaskMatcher) AddTask(task *internalTask) error {
-	if !task.setRemoveFunc(func() { tm.data.RemoveTask(task) }) {
+	remove := task.setRemoveFunc(func() { tm.data.RemoveTask(task) })
+	if remove == nil {
 		return nil // handle race where task is evicted from reader before being added
 	}
-	return tm.data.EnqueueTaskNoWait(task)
+	if err := tm.data.EnqueueTaskNoWait(task); err != nil {
+		task.clearRemoveFunc(remove)
+		return err
+	}
+	return nil
 }
 
 func (tm *priTaskMatcher) emitDispatchLatency(task *internalTask, forwarded bool) {

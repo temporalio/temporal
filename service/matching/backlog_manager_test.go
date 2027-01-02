@@ -1202,12 +1202,12 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 		lock.Lock()
 		defer lock.Unlock()
 		e := tasks.PushBack(t)
-		if !t.setRemoveFunc(func() {
+		if t.setRemoveFunc(func() {
 			lock.Lock()
 			defer lock.Unlock()
 			tasks.Remove(e)
 			log("buf evict %s -> %d\n", t.fairLevel(), tasks.Len())
-		}) {
+		}) == nil {
 			tasks.Remove(e)
 			return nil
 		}
