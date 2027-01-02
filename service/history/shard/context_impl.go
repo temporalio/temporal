@@ -506,7 +506,7 @@ func (s *ContextImpl) AddTasks(
 	if persistence.OperationPossiblySucceeded(err) {
 		engine.NotifyNewTasks(request.Tasks)
 	}
-	return err
+	return persistence.UnwrapTaskWriteNotCommitted(err)
 }
 
 func (s *ContextImpl) AddSpeculativeWorkflowTaskTimeoutTask(
@@ -1646,7 +1646,8 @@ func (s *ContextImpl) handleWriteErrorLocked(
 		// append history can be blindly retried
 		return err
 
-	case *persistence.CurrentWorkflowConditionFailedError,
+	case *persistence.TaskWriteNotCommittedError,
+		*persistence.CurrentWorkflowConditionFailedError,
 		*persistence.WorkflowConditionFailedError,
 		*persistence.WorkflowRunAlreadyExistsError,
 		*persistence.ConditionFailedError,
