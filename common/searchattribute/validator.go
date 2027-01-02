@@ -117,15 +117,16 @@ func (v *Validator) Validate(searchAttributes *commonpb.SearchAttributes, namesp
 		if err != nil {
 			if errors.Is(err, sadefs.ErrInvalidName) {
 				return v.validationError(
-					"search attribute %s is not defined",
 					saFieldName,
 					namespace,
+					"search attribute %s is not defined",
 				)
 			}
 			return v.validationError(
-				fmt.Sprintf("unable to get %%s search attribute type: %v", err),
 				saFieldName,
 				namespace,
+				"unable to get %s search attribute type: %v",
+				err,
 			)
 		}
 
@@ -159,13 +160,11 @@ func (v *Validator) Validate(searchAttributes *commonpb.SearchAttributes, namesp
 				invalidValue = fmt.Sprintf("value from <%s>", saPayload.String())
 			}
 			return v.validationError(
-				fmt.Sprintf(
-					"invalid value for search attribute %%s of type %s: %v",
-					saType,
-					invalidValue,
-				),
 				saFieldName,
 				namespace,
+				"invalid value for search attribute %s of type %s: %v",
+				saType,
+				invalidValue,
 			)
 		}
 
@@ -179,13 +178,11 @@ func (v *Validator) Validate(searchAttributes *commonpb.SearchAttributes, namesp
 					invalidValue = fmt.Sprintf("value from <%s>", saPayload.String())
 				}
 				err = v.validationError(
-					fmt.Sprintf(
-						"invalid value for search attribute %%s of type %s: %v",
-						saType,
-						invalidValue,
-					),
 					saFieldName,
 					namespace,
+					"invalid value for search attribute %s of type %s: %v",
+					saType,
+					invalidValue,
 				)
 				acceptedInvalidValueKeywordList.With(v.metricsHandler).Record(1, metrics.NamespaceTag(namespace))
 				v.logger.Warn("invalid KeywordList value decoded successfully", tag.Error(err))
@@ -208,14 +205,11 @@ func (v *Validator) ValidateSize(searchAttributes *commonpb.SearchAttributes, na
 	for saFieldName, saPayload := range searchAttributes.GetIndexedFields() {
 		if len(saPayload.GetData()) > v.searchAttributesSizeOfValueLimit(namespace) {
 			return v.validationError(
-				fmt.Sprintf(
-					"search attribute %s value size %d exceeds size limit %d",
-					"%s",
-					len(saPayload.GetData()),
-					v.searchAttributesSizeOfValueLimit(namespace),
-				),
 				saFieldName,
 				namespace,
+				"search attribute %s value size %d exceeds size limit %d",
+				len(saPayload.GetData()),
+				v.searchAttributesSizeOfValueLimit(namespace),
 			)
 		}
 	}
@@ -232,14 +226,15 @@ func (v *Validator) ValidateSize(searchAttributes *commonpb.SearchAttributes, na
 }
 
 // Generates a validation error with search attribute alias resolution.
-// Input `msg` must contain a single occurrence of `%s` that will be substituted
-// by the search attribute alias.
-func (v *Validator) validationError(msg string, saFieldName string, namespace string) error {
+// The first verb in `format` is substituted by the search attribute alias, and
+// the remaining verbs by `args`. Values are only formatted once, so a `%` in a
+// value is kept as is.
+func (v *Validator) validationError(saFieldName string, namespace string, format string, args ...any) error {
 	saAlias, err := v.getAlias(saFieldName, namespace)
 	if err != nil {
 		return err
 	}
-	return serviceerror.NewInvalidArgumentf(msg, saAlias)
+	return serviceerror.NewInvalidArgumentf(format, append([]any{saAlias}, args...)...)
 }
 
 func (v *Validator) getAlias(saFieldName string, namespaceName string) (string, error) {
