@@ -1846,3 +1846,211 @@ func assignedWorkflowID(assigned *atomic.Bool) func() string {
 		return ""
 	}
 }
+
+// A rejected add must not remain registered with the stopped matcher. The
+// retry path of either reader reuses the task rather than constructing a new one.
+func (s *PriMatcherSuite) TestBacklogReaderRetriesStoppedMatcher() {
+	for _, tc := range []struct {
+		name   string
+		fair   bool
+		cancel bool
+	}{
+		{name: "priority"},
+		{name: "fair", fair: true},
+		{name: "priority canceled", cancel: true},
+		{name: "fair canceled", fair: true, cancel: true},
+	} {
+		s.Run(tc.name, func() {
+			synctest.Test(s.T(), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				stopped := s.newTestMatcher(ctx, testMatcherOpts{})
+				replacement := s.newTestMatcher(ctx, testMatcherOpts{
+					config: func(cfg *taskQueueConfig) {
+						cfg.MaxTaskDeleteBatchSize = func() int { return 1000 }
+						cfg.TaskDeleteInterval = func() time.Duration { return time.Hour }
+					},
+				})
+				stopped.Stop()
+				defer replacement.Stop()
+				first, retry := make(chan error, 1), make(chan error, 1)
+				pqMgr := NewMockphysicalTaskQueueManager(gomock.NewController(t))
+				initial := pqMgr.EXPECT().AddSpooledTask(gomock.Any()).DoAndReturn(func(task *internalTask) error {
+					err := stopped.AddTask(task)
+					first <- err
+					return err
+				})
+				if !tc.cancel {
+					pqMgr.EXPECT().AddSpooledTask(gomock.Any()).After(initial).DoAndReturn(func(task *internalTask) error {
+						err := replacement.AddTask(task)
+						retry <- err
+						return err
+					})
+				}
+
+				info := &persistencespb.AllocatedTaskInfo{
+					TaskId: 42, TaskPass: 1,
+					Data: &persistencespb.TaskInfo{CreateTime: timestamppb.Now()},
+				}
+				db := &taskQueueDB{
+					logger: s.logger,
+					subqueues: []*dbSubqueue{{
+						SubqueueInfo: persistencespb.SubqueueInfo{ApproximateBacklogCount: 1},
+						maxReadLevel: info.TaskId,
+					}},
+				}
+				var getLoadedTasks func() int
+				var getAckLevel func() int64
+				if tc.fair {
+					blm := &fairBacklogManagerImpl{
+						pqMgr: pqMgr, config: replacement.config, db: db,
+						logger: s.logger, throttledLogger: s.logger, metricsHandler: metrics.NoopMetricsHandler,
+						tqCtx: ctx,
+					}
+					reader := newFairTaskReader(blm, subqueueZero, fairLevel{})
+					getLoadedTasks = reader.getLoadedTasks
+					getAckLevel = func() int64 { _, ack := reader.getLevels(); return ack.id }
+					reader.mergeTasks([]*persistencespb.AllocatedTaskInfo{info}, mergeReadToEnd)
+				} else {
+					blm := &priBacklogManagerImpl{
+						pqMgr: pqMgr, config: replacement.config, db: db,
+						logger: s.logger, throttledLogger: s.logger, metricsHandler: metrics.NoopMetricsHandler,
+						tqCtx: ctx,
+					}
+					reader := newPriTaskReader(blm, subqueueZero, 0)
+					getLoadedTasks = reader.getLoadedTasks
+					getAckLevel = func() int64 { _, ack := reader.getLevels(); return ack }
+					reader.signalNewTasks(subqueueCreateTasksResponse{
+						tasks:             []*persistencespb.AllocatedTaskInfo{info},
+						maxReadLevelAfter: info.TaskId,
+					})
+				}
+				require.ErrorIs(t, await.Rcv(t, first), errMatcherStopped)
+				require.Equal(t, 1, getLoadedTasks())
+				require.Zero(t, getAckLevel())
+
+				poll := func() (*internalTask, error) {
+					return replacement.Poll(ctx, &pollMetadata{
+						conditions: &matchingservice.PollConditions{NoWait: true},
+					})
+				}
+				if tc.cancel {
+					cancel()
+					synctest.Wait()
+					_, err := poll()
+					require.ErrorIs(t, err, errNoTasks)
+					require.Equal(t, 1, getLoadedTasks())
+					require.Zero(t, getAckLevel())
+					return
+				}
+				select {
+				case err := <-retry:
+					require.NoError(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("reader did not retry on replacement matcher")
+				}
+				got, err := poll()
+				require.NoError(t, err)
+				require.Equal(t, info.GetTaskId(), got.event.GetTaskId())
+				got.finish(nil)
+				require.Zero(t, getLoadedTasks())
+				require.Equal(t, info.GetTaskId(), getAckLevel())
+				require.Zero(t, db.getTotalApproximateBacklogCount())
+				_, err = poll()
+				require.ErrorIs(t, err, errNoTasks)
+			})
+		})
+	}
+}
+
+func (s *PriMatcherSuite) TestRejectedMatcherAddPreservesConcurrentEviction() {
+	t := s.T()
+	ctx := t.Context()
+	stopped := s.newTestMatcher(ctx, testMatcherOpts{})
+	stopped.Stop()
+	replacement := s.newTestMatcher(ctx, testMatcherOpts{})
+	defer replacement.Stop()
+
+	completed := make(chan taskResponse, 1)
+	task := s.newBacklogTask(42, completed)
+	// Force the add to install its removal function before discovering
+	// that the matcher is stopped. Eviction swaps the sentinel before
+	// waiting to remove from that same locked matcher.
+	stopped.data.lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			stopped.data.lock.Unlock()
+		}
+	}()
+	added, evicted := make(chan error, 1), make(chan struct{}, 1)
+	go func() { added <- stopped.AddTask(task) }()
+	await.RequireTrue(t, func() bool {
+		remove := task.removeFromMatcher.Load()
+		return remove != &removeFuncNotAddedYet && remove != &removeFuncEvicted
+	})
+	go func() { task.setEvicted(); evicted <- struct{}{} }()
+	await.RequireTrue(t, func() bool {
+		return task.removeFromMatcher.Load() == &removeFuncEvicted
+	})
+	stopped.data.lock.Unlock()
+	locked = false
+	require.ErrorIs(t, await.Rcv(t, added), errMatcherStopped)
+	await.Rcv(t, evicted)
+	require.NoError(t, replacement.AddTask(task))
+	got, err := replacement.Poll(ctx, &pollMetadata{
+		conditions: &matchingservice.PollConditions{NoWait: true},
+	})
+	require.ErrorIs(t, err, errNoTasks)
+	require.Nil(t, got)
+	require.Empty(t, completed)
+}
+
+func (s *PriMatcherSuite) TestMatcherDuplicateAddPreservesOwner() {
+	ctx := s.T().Context()
+	first := s.newTestMatcher(ctx, testMatcherOpts{})
+	defer first.Stop()
+	second := s.newTestMatcher(ctx, testMatcherOpts{})
+	defer second.Stop()
+	done := make(chan taskResponse, 1)
+	task := s.newBacklogTask(42, done)
+	s.Require().NoError(first.AddTask(task))
+	s.Require().NoError(second.AddTask(task))
+	meta := &pollMetadata{conditions: &matchingservice.PollConditions{NoWait: true}}
+	got, err := second.Poll(ctx, meta)
+	s.Require().ErrorIs(err, errNoTasks)
+	s.Require().Nil(got)
+	got, err = first.Poll(ctx, meta)
+	s.Require().NoError(err)
+	s.Require().Same(task, got)
+	got.finish(nil)
+	s.Require().NoError(await.Rcv(s.T(), done).err())
+	got, err = first.Poll(ctx, meta)
+	s.Require().ErrorIs(err, errNoTasks)
+	s.Require().Nil(got)
+	s.Require().Empty(done)
+}
+
+func (s *PriMatcherSuite) TestMatcherRepeatedRejectedAdds() {
+	ctx := s.T().Context()
+	stopped := s.newTestMatcher(ctx, testMatcherOpts{})
+	stopped.Stop()
+	replacement := s.newTestMatcher(ctx, testMatcherOpts{})
+	defer replacement.Stop()
+
+	done := make(chan taskResponse, 1)
+	task := s.newBacklogTask(42, done)
+	for range 2 {
+		s.Require().ErrorIs(stopped.AddTask(task), errMatcherStopped)
+	}
+	s.Require().NoError(replacement.AddTask(task))
+	meta := &pollMetadata{conditions: &matchingservice.PollConditions{NoWait: true}}
+	got, err := replacement.Poll(ctx, meta)
+	s.Require().NoError(err)
+	s.Require().Same(task, got)
+	got.finish(nil)
+	s.Require().NoError(await.Rcv(s.T(), done).err())
+	_, err = replacement.Poll(ctx, meta)
+	s.Require().ErrorIs(err, errNoTasks)
+	s.Require().Empty(done)
+}
