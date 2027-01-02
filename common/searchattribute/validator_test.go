@@ -124,6 +124,16 @@ func (s *searchAttributesValidatorSuite) TestSearchAttributesValidate() {
 	s.Error(err)
 	s.Equal("invalid value for search attribute Bool01 of type Bool: 123", err.Error())
 
+	// A % in the invalid value must be kept as is, not read as a format verb.
+	for _, invalid := range []string{"50%", "foo%sbar", "%d%%"} {
+		attr.IndexedFields = map[string]*commonpb.Payload{
+			"Int01": payload.EncodeString(invalid),
+		}
+		err = saValidator.Validate(attr, namespace)
+		s.Error(err)
+		s.Equal("invalid value for search attribute Int01 of type Int: "+invalid, err.Error())
+	}
+
 	mockCounter := metrics.NewMockCounterIface(s.ctrl)
 	mockCounter.EXPECT().Record(
 		int64(1),
